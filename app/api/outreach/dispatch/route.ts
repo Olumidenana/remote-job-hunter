@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { OutreachTarget, generateDiagnosticPitch } from '@/lib/outreach-engine';
 import { sendApplicationOnBehalf } from '@/lib/outbound-mailer';
-import { recordApplication, isAlreadyApplied, syncPersistentHistory } from '@/lib/tracker';
-import { RemoteJob, ApplicationPackage } from '@/types/job';
+import {
+  recordApplicationAsync,
+  isAlreadyApplied,
+  syncPersistentHistory,
+  canonicalizeJobUrl,
+  appendEngineLog,
+  getEngineLogs,
+} from '@/lib/tracker';
+import { RemoteJob, ApplicationPackage, ApplicationRecord } from '@/types/job';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,26 +19,35 @@ export async function POST(req: NextRequest) {
 
     if (!target || !target.company || !target.contactEmail) {
       return NextResponse.json(
-        { success: false, error: 'Invalid outreach target data' },
+        { success: false, error: 'A real company name and verified contact email are required.' },
         { status: 400 }
       );
     }
 
-    // Sync persistent history across serverless cold starts
-    await syncPersistentHistory();
+    await syncPersistentHistory(undefined, true);
 
-    // Anti-Spam Check: Never send twice to the same company or domain
     if (isAlreadyApplied(target.id, target.company, undefined, target.contactEmail, target.domain)) {
-      return NextResponse.json({
-        success: true,
-        mode: 'ALREADY_CONTACTED_SUPPRESSED',
-        message: `Employer "${target.company}" (${target.contactEmail}) has already received an architectural diagnostic pitch. Suppressed to prevent duplicate emails.`,
+      const msg = `Duplicate blocked: "${target.company}" (${target.contactEmail}) was already contacted.`;
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'DEDUP',
+        company: target.company,
+        target: target.contactEmail,
+        message: msg,
       });
+      return NextResponse.json(
+        {
+          success: false,
+          duplicateBlocked: true,
+          error: msg,
+          logs: getEngineLogs(),
+        },
+        { status: 409 }
+      );
     }
 
     const pitchPkg = generateDiagnosticPitch(target);
 
-    // Adapt to RemoteJob and ApplicationPackage structure for outbound mailer
     const pseudoJob: RemoteJob = {
       id: target.id,
       title: `Architectural Diagnostic: ${target.urgencyHook}`,
@@ -41,12 +57,12 @@ export async function POST(req: NextRequest) {
       url: `https://${target.domain}`,
       applyUrl: `mailto:${target.contactEmail}`,
       source: 'Direct',
-      tags: [target.sector.toLowerCase(), 'architecture', 'systems', 'consulting'],
+      tags: [target.sector.toLowerCase(), 'architecture', 'systems'],
       description: target.diagnosedProblem,
       publishedAt: new Date().toISOString(),
       matchScore: 98,
       matchReasons: [target.urgencyHook],
-      synergyStack: ['Systems Architecture', 'Latency Reduction', 'Concurrency Locks'],
+      synergyStack: ['Full-Stack Systems', 'API Reliability'],
     };
 
     const applicationPkg: ApplicationPackage = {
@@ -62,8 +78,10 @@ export async function POST(req: NextRequest) {
       recommendedCVName: pitchPkg.recommendedCVName,
       instructions: {
         recipientEmail: target.contactEmail,
+        emailSource: 'EXPLICIT_BODY',
+        applicationRoute: 'DIRECT_EMAIL',
         secretCodeWords: [],
-        detectedInstructions: [`Proactive diagnostic outreach for ${target.sector}`],
+        detectedInstructions: [`Verified custom outreach for ${target.sector}`],
         requiredAnswers: [],
         recommendedCV: target.recommendedCV,
         recommendedCVFile: pitchPkg.recommendedCVFile,
@@ -72,24 +90,29 @@ export async function POST(req: NextRequest) {
       },
       atsAnalysis: {
         atsScore: 98,
-        matchingKeywords: ['systems', 'architecture', 'concurrency', 'performance'],
+        matchingKeywords: ['systems', 'architecture'],
         missingKeywords: [],
-        recommendedHeadline: 'Sovereign Architecture & High-Performance Systems Engineer',
+        recommendedHeadline: 'Full-Stack Systems Engineer',
         tailoredSummary: pitchPkg.hookPitch,
       },
       safety: {
         safetyScore: 100,
         riskLevel: 'VERIFIED_SAFE',
         flags: [],
-        reasons: ['Direct Verified Organization'],
+        reasons: ['User-verified target'],
         isVerifiedCompany: true,
       },
     };
 
-    const dispatchResult = await sendApplicationOnBehalf(pseudoJob, applicationPkg, undefined, 'OUTREACH');
+    const dispatchResult = await sendApplicationOnBehalf(pseudoJob, applicationPkg, target.contactEmail, 'OUTREACH');
 
-    const record = {
+    const record: ApplicationRecord = {
       id: `outreach-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      type: 'OUTREACH',
+      sector: target.sector,
+      urgencyHook: target.urgencyHook,
+      flagshipUsed: target.candidateFlagshipUsed,
+      diagnosedProblem: target.diagnosedProblem,
       messageId: dispatchResult.messageId,
       jobId: target.id,
       company: target.company,
@@ -99,28 +122,55 @@ export async function POST(req: NextRequest) {
       actualDeliveredTo: dispatchResult.actualDeliveredTo,
       deliveryMode: dispatchResult.deliveryMode,
       mailtoUrl: pitchPkg.mailtoUrl,
+      applyUrl: `https://${target.domain}`,
+      canonicalJobUrl: canonicalizeJobUrl(`https://${target.domain}`),
       subject: pitchPkg.subject,
-      status: (dispatchResult.mode === 'LIVE_DISPATCH' ? 'SENT' : 'QUEUED') as 'SENT' | 'QUEUED',
+      status: dispatchResult.success ? 'SENT' : 'FAILED',
       sentAt: new Date().toISOString(),
       cvAttached: pitchPkg.recommendedCVFile,
+      mxVerified: dispatchResult.mxVerified,
+      errorMessage: dispatchResult.error,
       complianceNotes: [
         `Urgency Hook: ${target.urgencyHook}`,
-        `Diagnosed: ${target.diagnosedProblem.substring(0, 50)}...`,
         `Flagship Cited: ${target.candidateFlagshipUsed}`,
       ],
     };
 
-    recordApplication(record);
+    await recordApplicationAsync(record);
+    await appendEngineLog({
+      level: dispatchResult.success ? 'SUCCESS' : 'ERROR',
+      category: dispatchResult.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
+      company: target.company,
+      target: target.contactEmail,
+      message: dispatchResult.success
+        ? `Custom outreach verified (MX ok) and sent to ${target.contactEmail}`
+        : dispatchResult.error || 'Outreach dispatch failed',
+      detail: dispatchResult.note,
+    });
+
+    if (!dispatchResult.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: dispatchResult.error || dispatchResult.note || 'Outreach dispatch failed',
+          dispatch: dispatchResult,
+          record,
+          logs: getEngineLogs(),
+        },
+        { status: dispatchResult.mxVerified ? 502 : 422 }
+      );
+    }
 
     return NextResponse.json({
       success: true,
       dispatch: dispatchResult,
       record,
+      logs: getEngineLogs(),
       mailtoUrl: pitchPkg.mailtoUrl,
-      message: `Strategic Diagnostic Pitch prepared for ${target.company} (${target.contactEmail}) with ${pitchPkg.recommendedCVName} attached!`,
+      message: `Verified outreach sent to ${target.company} (${target.contactEmail})!`,
     });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : 'Failed to dispatch diagnostic outreach';
-    return NextResponse.json({ success: false, error: errorMsg }, { status: 500 });
+    const errorMsg = err instanceof Error ? err.message : 'Failed to dispatch outreach';
+    return NextResponse.json({ success: false, error: errorMsg, logs: getEngineLogs() }, { status: 500 });
   }
 }

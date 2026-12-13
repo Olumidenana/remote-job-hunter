@@ -1,19 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchRemoteJobs } from '@/lib/job-engine';
 import { generateApplicationPackage } from '@/lib/pitch-generator';
-import { sendApplicationOnBehalf } from '@/lib/outbound-mailer';
+import { sendApplicationOnBehalf, sendFormReminderDigest, FormReminderItem } from '@/lib/outbound-mailer';
 import {
-  recordApplication,
+  recordApplicationAsync,
   isAlreadyApplied,
   getApplicationHistory,
   syncPersistentHistory,
   normalizeCompany,
   extractDomain,
+  canonicalizeJobUrl,
+  appendEngineLog,
+  getEngineLogs,
+  getStorageHealth,
 } from '@/lib/tracker';
 import { DEFAULT_CANDIDATE } from '@/lib/profile';
-import { ApplicationRecord, RemoteJob, ApplicationPackage } from '@/types/job';
-import { getQuotaStatus, canDispatch } from '@/lib/quota-tracker';
-import { CURATED_OUTREACH_TARGETS, generateDiagnosticPitch, OutreachTarget } from '@/lib/outreach-engine';
+import { ApplicationRecord, RemoteJob } from '@/types/job';
+import { getQuotaStatus } from '@/lib/quota-tracker';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,9 +29,7 @@ export async function POST(req: NextRequest) {
 }
 
 /**
- * Strict Anti-Spam Selection:
- * Ensures every single target in a batch belongs to a 100% UNIQUE company and UNIQUE domain.
- * Never applies to the same employer twice.
+ * Selects unique companies & domains that have not yet been applied to or reminded about.
  */
 function selectDiverseUniqueCompanies(
   jobs: RemoteJob[],
@@ -39,25 +40,15 @@ function selectDiverseUniqueCompanies(
   const seenDomains = new Set<string>();
   const selected: RemoteJob[] = [];
 
-  // Sort by match score descending to pick the single best job for each employer
   const sorted = [...jobs].sort((a, b) => b.matchScore - a.matchScore);
 
   for (const job of sorted) {
     const cNorm = normalizeCompany(job.company);
     const domain = extractDomain(job.instructions?.recipientEmail) || extractDomain(job.url);
 
-    // 1. Prevent selecting the same company twice in this run
-    if (cNorm && seenCompanies.has(cNorm)) {
-      continue;
-    }
-
-    // 2. Prevent selecting the same corporate domain twice in this run
-    if (domain && seenDomains.has(domain)) {
-      continue;
-    }
-
-    // 3. Prevent selecting any company/domain already in historical outbox or client history
-    if (isAlreadyApplied(job.id, job.company, job.title, job.instructions?.recipientEmail, job.url, extraHistory)) {
+    if (cNorm && seenCompanies.has(cNorm)) continue;
+    if (domain && seenDomains.has(domain)) continue;
+    if (isAlreadyApplied(job.id, job.company, job.title, job.instructions?.recipientEmail, job.applyUrl || job.url, extraHistory)) {
       continue;
     }
 
@@ -65,9 +56,7 @@ function selectDiverseUniqueCompanies(
     if (domain) seenDomains.add(domain);
     selected.push(job);
 
-    if (selected.length >= limit) {
-      break;
-    }
+    if (selected.length >= limit) break;
   }
 
   return selected;
@@ -75,58 +64,89 @@ function selectDiverseUniqueCompanies(
 
 async function handleAutoApply(req: NextRequest) {
   try {
-    let body: any = {};
+    let body: Record<string, unknown> = {};
     if (req.method === 'POST') {
       try {
-        body = await req.json();
+        body = (await req.json()) as Record<string, unknown>;
       } catch {
         body = {};
       }
     }
 
     const isTest = req.nextUrl.searchParams.get('test') === 'true' || body?.test === true;
-    const testRecipient = req.nextUrl.searchParams.get('recipient') || body?.recipient || DEFAULT_CANDIDATE.email;
-    const maxApplications = parseInt(req.nextUrl.searchParams.get('limit') || body?.limit || '20', 10);
-    const includeOutreach = req.nextUrl.searchParams.get('outreach') !== 'false' && body?.outreach !== false;
-    const maxOutreach = parseInt(req.nextUrl.searchParams.get('outreachLimit') || body?.outreachLimit || '5', 10);
+    const testRecipient =
+      req.nextUrl.searchParams.get('recipient') ||
+      (typeof body?.recipient === 'string' ? body.recipient : DEFAULT_CANDIDATE.email);
+    const maxApplications = parseInt(
+      req.nextUrl.searchParams.get('limit') || String(body?.limit ?? '10'),
+      10
+    );
+    const maxFormReminders = parseInt(
+      req.nextUrl.searchParams.get('formLimit') || String(body?.formLimit ?? '8'),
+      10
+    );
 
-    // Sync client-side persistent history and query permanent Resend/KV history
-    const clientHistory: ApplicationRecord[] = Array.isArray(body?.clientHistory) ? body.clientHistory : [];
-    const mergedHistory = await syncPersistentHistory(clientHistory);
+    // 1. Sync persistent history BEFORE scanning or dispatching
+    const clientHistory: ApplicationRecord[] = Array.isArray(body?.clientHistory)
+      ? (body.clientHistory as ApplicationRecord[])
+      : [];
+    const mergedHistory = await syncPersistentHistory(clientHistory, true);
+    const storageHealth = getStorageHealth();
 
-    // 1. Fetch latest real-time jobs
+    if (!storageHealth.isPersistent && storageHealth.warning) {
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'STORAGE',
+        message: 'Running on ephemeral storage',
+        detail: storageHealth.warning,
+      });
+    }
+
+    // 2. Fetch live remote jobs
     const scan = await fetchRemoteJobs();
 
-    // 2. Filter for safe, unapplied, high-scoring matches
-    const eligibleJobs: RemoteJob[] = [];
+    // 3. Separate jobs strictly into:
+    //    - directEmailJobs (explicit recruiter email in listing — NEVER guessed!)
+    //    - formOnlyJobs (external web form like Greenhouse/Lever/Workday — routed to Form Reminders!)
     const directEmailJobs: RemoteJob[] = [];
+    const formOnlyJobs: RemoteJob[] = [];
+    let skippedDuplicates = 0;
 
     for (const job of scan.matchedJobs) {
       if (job.safety && job.safety.riskLevel === 'SUSPICIOUS_SCAM') {
         continue;
       }
 
-      // Check against duplicate company or domain
-      if (isAlreadyApplied(job.id, job.company, job.title, job.instructions?.recipientEmail, job.url, mergedHistory)) {
+      if (isAlreadyApplied(job.id, job.company, job.title, job.instructions?.recipientEmail, job.applyUrl || job.url, mergedHistory)) {
+        skippedDuplicates++;
         continue;
       }
 
       if (job.matchScore >= 75) {
-        eligibleJobs.push(job);
-        if (job.instructions?.hasDirectEmail) {
+        if (job.instructions?.applicationRoute === 'DIRECT_EMAIL' && job.instructions?.hasDirectEmail && job.instructions?.recipientEmail) {
           directEmailJobs.push(job);
+        } else {
+          formOnlyJobs.push(job);
         }
       }
     }
 
-    // TEST MODE: Sends 1 preview application to candidate.email
+    if (skippedDuplicates > 0) {
+      await appendEngineLog({
+        level: 'INFO',
+        category: 'DEDUP',
+        message: `Blocked ${skippedDuplicates} duplicate job(s) already sent or reminded.`,
+      });
+    }
+
+    // TEST MODE: Send 1 verified test email to candidate's own inbox
     if (isTest) {
-      const topJob = eligibleJobs[0] || scan.matchedJobs[0];
+      const topJob = directEmailJobs[0] || formOnlyJobs[0] || scan.matchedJobs[0];
       if (!topJob) {
-        return NextResponse.json({
-          success: false,
-          error: 'No matching jobs available to test with',
-        }, { status: 404 });
+        return NextResponse.json(
+          { success: false, error: 'No matching jobs available to test with' },
+          { status: 404 }
+        );
       }
 
       const pkg = generateApplicationPackage(topJob);
@@ -139,22 +159,37 @@ async function handleAutoApply(req: NextRequest) {
         jobId: topJob.id,
         company: topJob.company,
         jobTitle: topJob.title,
-        recipientEmail: topJob.instructions?.recipientEmail || `jobs@${normalizeCompany(topJob.company)}.com`,
-        companyEmailPicked: topJob.instructions?.recipientEmail || `jobs@${normalizeCompany(topJob.company)}.com`,
-        actualDeliveredTo: testRecipient,
-        deliveryMode: 'SANDBOX_FORWARD_READY',
+        recipientEmail: testRecipient,
+        companyEmailPicked: topJob.instructions?.recipientEmail || '',
+        actualDeliveredTo: dispatch.actualDeliveredTo,
+        deliveryMode: dispatch.deliveryMode,
         mailtoUrl: dispatch.mailtoUrl,
+        applyUrl: topJob.applyUrl,
+        canonicalJobUrl: canonicalizeJobUrl(topJob.applyUrl || topJob.url),
         subject: `[TEST RUN] ${dispatch.subject}`,
-        status: (dispatch.mode === 'LIVE_DISPATCH' ? 'SENT' : 'QUEUED'),
+        status: dispatch.success ? 'SENT' : 'FAILED',
         sentAt: new Date().toISOString(),
         cvAttached: dispatch.cvAttached,
+        mxVerified: dispatch.mxVerified,
+        errorMessage: dispatch.error,
         complianceNotes: dispatch.instructionsApplied,
       };
 
-      recordApplication(record);
+      await recordApplicationAsync(record);
+      await appendEngineLog({
+        level: dispatch.success ? 'SUCCESS' : 'ERROR',
+        category: 'DISPATCH',
+        company: topJob.company,
+        jobTitle: topJob.title,
+        target: testRecipient,
+        message: dispatch.success
+          ? `Test email delivered to ${testRecipient}`
+          : `Test email failed: ${dispatch.error || 'Unknown error'}`,
+        detail: dispatch.note,
+      });
 
       return NextResponse.json({
-        success: true,
+        success: dispatch.success,
         mode: 'TEST_DISPATCH',
         recipient: testRecipient,
         jobTitle: topJob.title,
@@ -163,187 +198,193 @@ async function handleAutoApply(req: NextRequest) {
         dispatchResult: dispatch,
         record,
         applications: getApplicationHistory(),
-        message: `Test application dispatched to ${testRecipient} with ${dispatch.cvAttached} attached! Check your inbox.`,
+        logs: getEngineLogs(),
+        storageHealth,
+        error: dispatch.error,
+        message: dispatch.success
+          ? `Test application dispatched to ${testRecipient} with ${dispatch.cvAttached} attached.`
+          : `Test dispatch failed: ${dispatch.error}`,
+      }, { status: dispatch.success ? 200 : 502 });
+    }
+
+    // 4. Runner 1: Verified Direct-Email Job Applications (MX-checked, NEVER guessed!)
+    const quota = getQuotaStatus();
+    const dispatchedRecords: ApplicationRecord[] = [];
+    const failedRecords: ApplicationRecord[] = [];
+    const dispatchNotes: string[] = [];
+
+    if (!quota.isHardCapped && quota.remainingJobApps > 0 && directEmailJobs.length > 0) {
+      const safeJobLimit = Math.min(maxApplications, quota.remainingJobApps);
+      const targetsToApply = selectDiverseUniqueCompanies(directEmailJobs, safeJobLimit, mergedHistory);
+
+      for (const job of targetsToApply) {
+        const pkg = generateApplicationPackage(job);
+        const dispatch = await sendApplicationOnBehalf(job, pkg, undefined, 'JOB_APP');
+
+        const record: ApplicationRecord = {
+          id: `auto-app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          type: 'JOB_APP',
+          messageId: dispatch.messageId,
+          jobId: job.id,
+          company: job.company,
+          jobTitle: job.title,
+          recipientEmail: dispatch.targetCompanyEmail || dispatch.recipient,
+          companyEmailPicked: dispatch.targetCompanyEmail || dispatch.recipient,
+          actualDeliveredTo: dispatch.actualDeliveredTo,
+          deliveryMode: dispatch.deliveryMode,
+          mailtoUrl: dispatch.mailtoUrl,
+          applyUrl: job.applyUrl,
+          canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+          subject: dispatch.subject,
+          status: dispatch.success ? 'SENT' : 'FAILED',
+          sentAt: new Date().toISOString(),
+          cvAttached: dispatch.cvAttached,
+          mxVerified: dispatch.mxVerified,
+          errorMessage: dispatch.error,
+          complianceNotes: dispatch.instructionsApplied,
+        };
+
+        const persistRes = await recordApplicationAsync(record);
+        if (persistRes.duplicateBlocked) {
+          await appendEngineLog({
+            level: 'WARN',
+            category: 'DEDUP',
+            company: job.company,
+            jobTitle: job.title,
+            message: 'Duplicate blocked by Postgres UNIQUE constraint',
+          });
+          continue;
+        }
+
+        if (dispatch.success) {
+          dispatchedRecords.push(record);
+          dispatchNotes.push(`[VERIFIED SENT] ${job.company} (${job.title}) -> ${dispatch.recipient}`);
+          await appendEngineLog({
+            level: 'SUCCESS',
+            category: 'DISPATCH',
+            company: job.company,
+            jobTitle: job.title,
+            target: dispatch.recipient,
+            message: `Email verified (MX ok) and sent to ${dispatch.recipient}`,
+            detail: dispatch.note,
+          });
+        } else {
+          failedRecords.push(record);
+          dispatchNotes.push(`[FAILED / BLOCKED] ${job.company} -> ${dispatch.error || 'Delivery failed'}`);
+          await appendEngineLog({
+            level: 'ERROR',
+            category: dispatch.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
+            company: job.company,
+            jobTitle: job.title,
+            target: dispatch.recipient || job.applyUrl,
+            message: dispatch.mxVerified ? 'Email delivery failed' : 'Blocked invalid/unroutable email before sending',
+            detail: dispatch.error || dispatch.note,
+          });
+        }
+      }
+    } else if (directEmailJobs.length === 0) {
+      dispatchNotes.push('[DIRECT EMAILS] 0 unapplied listings had an explicit recruiter email (guessing disabled to prevent bounce-backs).');
+    } else {
+      dispatchNotes.push(`[QUOTA SHIELD] Daily job quota reached (${quota.jobAppCount}/${quota.jobAppBudget}).`);
+    }
+
+    // 5. Runner 2: Smart Form Reminders (for ATS/Web-Form jobs with NO direct email)
+    const formReminderRecords: ApplicationRecord[] = [];
+    const formTargets = selectDiverseUniqueCompanies(
+      formOnlyJobs,
+      maxFormReminders,
+      [...mergedHistory, ...dispatchedRecords]
+    );
+
+    const reminderItems: FormReminderItem[] = [];
+    for (const job of formTargets) {
+      const pkg = generateApplicationPackage(job);
+      reminderItems.push({ job, pkg });
+
+      const reminderRecord: ApplicationRecord = {
+        id: `form-rem-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        type: 'FORM_REMINDER',
+        jobId: job.id,
+        company: job.company,
+        jobTitle: job.title,
+        recipientEmail: '',
+        companyEmailPicked: '',
+        actualDeliveredTo: DEFAULT_CANDIDATE.email,
+        deliveryMode: 'FORM_REMINDER_EMAIL',
+        applyUrl: job.applyUrl || job.url,
+        canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+        subject: `Form Apply Reminder: ${job.title} at ${job.company}`,
+        status: 'FORM_REMINDER',
+        sentAt: new Date().toISOString(),
+        cvAttached: pkg.recommendedCVFile,
+        mxVerified: false,
+        hookPitch: pkg.hookPitch,
+        prewrittenAnswers: pkg.instructions.requiredAnswers,
+        complianceNotes: pkg.instructions.detectedInstructions,
+      };
+
+      const saved = await recordApplicationAsync(reminderRecord);
+      if (!saved.duplicateBlocked) {
+        formReminderRecords.push(reminderRecord);
+        dispatchNotes.push(`[FORM REMINDER] ${job.company} (${job.title}) -> ${job.applyUrl}`);
+        await appendEngineLog({
+          level: 'INFO',
+          category: 'FORM_REMINDER',
+          company: job.company,
+          jobTitle: job.title,
+          target: job.applyUrl,
+          message: `No direct email listed — logged Form Reminder with tailored pitch & CV (${pkg.recommendedCVFile})`,
+        });
+      }
+    }
+
+    let formReminderEmailResult = null;
+    if (reminderItems.length > 0) {
+      formReminderEmailResult = await sendFormReminderDigest(reminderItems, DEFAULT_CANDIDATE.email);
+      dispatchNotes.push(`[REMINDER DIGEST] ${formReminderEmailResult.note}`);
+      await appendEngineLog({
+        level: formReminderEmailResult.success ? 'SUCCESS' : 'WARN',
+        category: 'FORM_REMINDER',
+        target: DEFAULT_CANDIDATE.email,
+        message: formReminderEmailResult.note,
+        detail: formReminderEmailResult.error,
       });
     }
 
-    // 3. Autonomous Execution: Runner 1 (Inbound Job Applications)
-    const quota = getQuotaStatus();
-    const dispatchedRecords: ApplicationRecord[] = [];
-    const dispatchNotes: string[] = [];
-
-    if (!quota.isHardCapped && quota.remainingJobApps > 0) {
-      const safeJobLimit = Math.min(maxApplications, quota.remainingJobApps);
-      const pool = directEmailJobs.length > 0 ? directEmailJobs : eligibleJobs;
-      const targetsToApply = selectDiverseUniqueCompanies(pool, safeJobLimit, mergedHistory);
-
-      for (const job of targetsToApply) {
-        try {
-          const pkg = generateApplicationPackage(job);
-          const dispatch = await sendApplicationOnBehalf(job, pkg, undefined, 'JOB_APP');
-
-          const record: ApplicationRecord = {
-            id: `auto-app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-            type: 'JOB_APP',
-            messageId: dispatch.messageId,
-            jobId: job.id,
-            company: job.company,
-            jobTitle: job.title,
-            recipientEmail: dispatch.targetCompanyEmail || dispatch.recipient,
-            companyEmailPicked: dispatch.targetCompanyEmail || dispatch.recipient,
-            actualDeliveredTo: dispatch.actualDeliveredTo,
-            deliveryMode: dispatch.deliveryMode,
-            mailtoUrl: dispatch.mailtoUrl,
-            subject: dispatch.subject,
-            status: (dispatch.mode === 'LIVE_DISPATCH' ? 'SENT' : 'QUEUED'),
-            sentAt: new Date().toISOString(),
-            cvAttached: dispatch.cvAttached,
-            complianceNotes: dispatch.instructionsApplied,
-          };
-
-          recordApplication(record);
-          dispatchedRecords.push(record);
-          dispatchNotes.push(`[JOB APP] ${job.company} (${job.title}) -> ${dispatch.recipient}`);
-        } catch (applyErr) {
-          console.error(`Failed auto-apply for job ${job.id}:`, applyErr);
-        }
-      }
-    } else {
-      dispatchNotes.push(`[JOB APP SHIELD] Daily job quota limit reached (${quota.jobAppCount}/${quota.jobAppBudget}). Job apps paused.`);
-    }
-
-    // 4. Autonomous Execution: Runner 2 (Proactive Strategic Diagnostic Outreach)
-    const dispatchedOutreaches: ApplicationRecord[] = [];
-    if (includeOutreach) {
-      const updatedQuota = getQuotaStatus();
-      if (!updatedQuota.isHardCapped && updatedQuota.remainingOutreach > 0) {
-        const safeOutreachLimit = Math.min(maxOutreach, updatedQuota.remainingOutreach);
-        
-        // Find un-contacted outreach targets
-        const pendingTargets = CURATED_OUTREACH_TARGETS.filter(t => 
-          !isAlreadyApplied(t.id, t.company, undefined, t.contactEmail, t.domain, [...mergedHistory, ...dispatchedRecords])
-        ).slice(0, safeOutreachLimit);
-
-        for (const target of pendingTargets) {
-          try {
-            const pitchPkg = generateDiagnosticPitch(target);
-            const pseudoJob: RemoteJob = {
-              id: target.id,
-              title: `Architectural Diagnostic: ${target.urgencyHook}`,
-              company: target.company,
-              location: 'Global Proactive Outreach',
-              isWorldwide: true,
-              url: `https://${target.domain}`,
-              applyUrl: `mailto:${target.contactEmail}`,
-              source: 'Direct',
-              tags: [target.sector.toLowerCase(), 'architecture', 'systems'],
-              description: target.diagnosedProblem,
-              publishedAt: new Date().toISOString(),
-              matchScore: 99,
-              matchReasons: [target.urgencyHook],
-              synergyStack: ['Systems Architecture', 'Latency Reduction'],
-            };
-
-            const appPkg: ApplicationPackage = {
-              jobId: target.id,
-              jobTitle: `Strategic Architecture Diagnostic`,
-              company: target.company,
-              recipientEmail: target.contactEmail,
-              subject: pitchPkg.subject,
-              hookPitch: pitchPkg.hookPitch,
-              fullCoverLetter: pitchPkg.fullBody,
-              mailtoUrl: pitchPkg.mailtoUrl,
-              recommendedCVFile: pitchPkg.recommendedCVFile,
-              recommendedCVName: pitchPkg.recommendedCVName,
-              instructions: {
-                recipientEmail: target.contactEmail,
-                secretCodeWords: [],
-                detectedInstructions: [`Proactive diagnostic outreach for ${target.sector}`],
-                requiredAnswers: [],
-                recommendedCV: target.recommendedCV,
-                recommendedCVFile: pitchPkg.recommendedCVFile,
-                hasDirectEmail: true,
-                complianceConfidence: 100,
-              },
-              atsAnalysis: {
-                atsScore: 99,
-                matchingKeywords: ['architecture', 'systems'],
-                missingKeywords: [],
-                recommendedHeadline: 'Sovereign Architecture & High-Performance Systems Engineer',
-                tailoredSummary: pitchPkg.hookPitch,
-              },
-              safety: {
-                safetyScore: 100,
-                riskLevel: 'VERIFIED_SAFE',
-                flags: [],
-                reasons: ['Direct Verified Organization'],
-                isVerifiedCompany: true,
-              },
-            };
-
-            const dispatchResult = await sendApplicationOnBehalf(pseudoJob, appPkg, undefined, 'OUTREACH');
-
-            const outreachRecord: ApplicationRecord = {
-              id: `outreach-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-              type: 'OUTREACH',
-              sector: target.sector,
-              urgencyHook: target.urgencyHook,
-              flagshipUsed: target.candidateFlagshipUsed,
-              diagnosedProblem: target.diagnosedProblem,
-              messageId: dispatchResult.messageId,
-              jobId: target.id,
-              company: target.company,
-              jobTitle: `Diagnostic Pitch: ${target.sector}`,
-              recipientEmail: target.contactEmail,
-              companyEmailPicked: target.contactEmail,
-              actualDeliveredTo: dispatchResult.actualDeliveredTo,
-              deliveryMode: dispatchResult.deliveryMode,
-              mailtoUrl: pitchPkg.mailtoUrl,
-              subject: pitchPkg.subject,
-              status: (dispatchResult.mode === 'LIVE_DISPATCH' ? 'SENT' : 'QUEUED'),
-              sentAt: new Date().toISOString(),
-              cvAttached: dispatchResult.cvAttached,
-              complianceNotes: [
-                `Sector: ${target.sector}`,
-                `Flagship: ${target.candidateFlagshipUsed}`,
-                `Urgency: ${target.urgencyHook}`,
-              ],
-            };
-
-            recordApplication(outreachRecord);
-            dispatchedOutreaches.push(outreachRecord);
-            dispatchNotes.push(`[OUTREACH] ${target.company} (${target.sector}) -> ${dispatchResult.recipient}`);
-          } catch (outErr) {
-            console.error(`Failed outreach dispatch for target ${target.id}:`, outErr);
-          }
-        }
-      } else {
-        dispatchNotes.push(`[OUTREACH SHIELD] Daily outreach quota limit reached. Outreach paused.`);
-      }
-    }
-
     const allRecords = getApplicationHistory();
+    const logs = getEngineLogs();
 
     return NextResponse.json({
       success: true,
-      mode: 'DUAL_AUTONOMOUS_CYCLE',
+      mode: 'VERIFIED_DUAL_ROUTE_CYCLE',
       scannedTotal: scan.totalScanned,
-      eligibleMatches: eligibleJobs.length,
+      eligibleDirectEmail: directEmailJobs.length,
+      eligibleFormOnly: formOnlyJobs.length,
+      skippedDuplicates,
       jobAppsDispatched: dispatchedRecords.length,
-      outreachesDispatched: dispatchedOutreaches.length,
-      totalDispatchedThisSweep: dispatchedRecords.length + dispatchedOutreaches.length,
+      failedCount: failedRecords.length,
+      formRemindersCreated: formReminderRecords.length,
+      outreachesDispatched: 0,
+      totalDispatchedThisSweep: dispatchedRecords.length,
       dispatchedJobs: dispatchedRecords,
-      dispatchedOutreaches,
+      failedJobs: failedRecords,
+      formReminders: formReminderRecords,
+      formReminderEmail: formReminderEmailResult,
       applications: allRecords,
+      logs,
+      storageHealth,
       outboxCount: allRecords.length,
       notes: dispatchNotes,
-      antiSpamPolicy: 'Strict 1-Email-Per-Employer Rule Enforced (100% Unique Companies & Domains Across All Engines)',
-      message: (dispatchedRecords.length + dispatchedOutreaches.length > 0)
-        ? `Cycle Complete: Dispatched ${dispatchedRecords.length} unique job applications and ${dispatchedOutreaches.length} proactive diagnostic outreaches across 100% distinct employers.`
-        : 'Cycle Complete: All scanned companies have already been contacted. Zero duplicate emails sent.',
+      message: `Sweep complete: ${dispatchedRecords.length} verified email(s) sent, ${formReminderRecords.length} Form Reminder(s) prepared, ${failedRecords.length} blocked/failed, ${skippedDuplicates} duplicate(s) skipped.`,
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : 'Autonomous apply cycle failed';
-    return NextResponse.json({ success: false, error: errorMsg }, { status: 500 });
+    await appendEngineLog({
+      level: 'ERROR',
+      category: 'DISPATCH',
+      message: 'Sweep crashed unexpectedly',
+      detail: errorMsg,
+    });
+    return NextResponse.json({ success: false, error: errorMsg, logs: getEngineLogs() }, { status: 500 });
   }
 }

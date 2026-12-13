@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { RemoteJob } from '@/types/job';
+import { ApplicationRecord, RemoteJob } from '@/types/job';
 import { generateApplicationPackage } from '@/lib/pitch-generator';
 import { sendApplicationOnBehalf } from '@/lib/outbound-mailer';
-import { recordApplication } from '@/lib/tracker';
+import {
+  recordApplicationAsync,
+  syncPersistentHistory,
+  isAlreadyApplied,
+  canonicalizeJobUrl,
+  appendEngineLog,
+  getEngineLogs,
+} from '@/lib/tracker';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,11 +24,33 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    await syncPersistentHistory(undefined, true);
+
+    const targetEmail = (overrideRecipient || job.instructions?.recipientEmail || '').trim().toLowerCase();
+
+    // Strict deduplication check before sending
+    if (isAlreadyApplied(job.id, job.company, job.title, targetEmail, job.applyUrl || job.url)) {
+      const msg = `Duplicate blocked: you already applied to or logged a reminder for ${job.company} (${job.title}).`;
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'DEDUP',
+        company: job.company,
+        jobTitle: job.title,
+        target: targetEmail || job.applyUrl,
+        message: msg,
+      });
+      return NextResponse.json(
+        { success: false, duplicateBlocked: true, error: msg, logs: getEngineLogs() },
+        { status: 409 }
+      );
+    }
+
     const pkg = generateApplicationPackage(job);
     const dispatchResult = await sendApplicationOnBehalf(job, pkg, overrideRecipient);
 
-    const record = {
+    const record: ApplicationRecord = {
       id: `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      type: 'JOB_APP',
       messageId: dispatchResult.messageId,
       jobId: job.id,
       company: job.company,
@@ -31,24 +60,59 @@ export async function POST(req: NextRequest) {
       actualDeliveredTo: dispatchResult.actualDeliveredTo,
       deliveryMode: dispatchResult.deliveryMode,
       mailtoUrl: dispatchResult.mailtoUrl,
+      applyUrl: job.applyUrl,
+      canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
       subject: dispatchResult.subject,
-      status: (dispatchResult.mode === 'LIVE_DISPATCH' ? 'SENT' : 'QUEUED') as 'SENT' | 'QUEUED',
+      status: dispatchResult.success ? 'SENT' : 'FAILED',
       sentAt: new Date().toISOString(),
       cvAttached: dispatchResult.cvAttached,
+      mxVerified: dispatchResult.mxVerified,
+      errorMessage: dispatchResult.error,
       complianceNotes: dispatchResult.instructionsApplied,
     };
 
-    recordApplication(record);
+    await recordApplicationAsync(record);
+    await appendEngineLog({
+      level: dispatchResult.success ? 'SUCCESS' : 'ERROR',
+      category: dispatchResult.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
+      company: job.company,
+      jobTitle: job.title,
+      target: dispatchResult.recipient || job.applyUrl,
+      message: dispatchResult.success
+        ? `Manual application sent to ${dispatchResult.recipient}`
+        : dispatchResult.error || 'Email dispatch failed',
+      detail: dispatchResult.note,
+    });
+
+    if (!dispatchResult.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: dispatchResult.error || dispatchResult.note || 'Email dispatch failed',
+          dispatch: dispatchResult,
+          record,
+          logs: getEngineLogs(),
+        },
+        { status: dispatchResult.mxVerified ? 502 : 422 }
+      );
+    }
 
     return NextResponse.json({
       success: true,
       dispatch: dispatchResult,
       record,
+      logs: getEngineLogs(),
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : 'Failed to dispatch application email';
+    await appendEngineLog({
+      level: 'ERROR',
+      category: 'DISPATCH',
+      message: 'Unhandled send error',
+      detail: errorMsg,
+    });
     return NextResponse.json(
-      { success: false, error: errorMsg },
+      { success: false, error: errorMsg, logs: getEngineLogs() },
       { status: 500 }
     );
   }

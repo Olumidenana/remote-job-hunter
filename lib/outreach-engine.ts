@@ -37,133 +37,14 @@ export interface DiagnosticPitchPackage {
   recommendedCVName: string;
 }
 
-export const CURATED_OUTREACH_TARGETS: OutreachTarget[] = [
-  {
-    id: 'outreach-target-1',
-    company: 'FinTech & Escrow Platforms (Global / EMEA)',
-    domain: 'fintech-settlements.com',
-    contactEmail: 'engineering@fintech-settlements.com',
-    sector: 'FINTECH_PAYMENTS',
-    diagnosedProblem: 'Double-spending vulnerability and ledger divergence during high-velocity simultaneous webhook settlements.',
-    consequenceOfDelay: 'If you rely on optimistic locking or un-sequenced database commits during peak volume spikes, you will face silent balance discrepancies, escrow disputes, and regulatory compliance audit failures.',
-    solvedBySystem: 'ChopOS strict PostgreSQL row-level locks (SELECT ... FOR UPDATE) coupled with automated Paystack multi-split escrow routing.',
-    candidateFlagshipUsed: 'ChopOS Merchant POS & Escrow Operating System',
-    urgencyHook: 'Your payment reconciliation is vulnerable to concurrency race conditions without row-level ACID locking.',
-    recommendedCV: 'FullStack',
-  },
-  {
-    id: 'outreach-target-2',
-    company: 'Algorithmic Trading & Prop Desks',
-    domain: 'quant-propdesks.com',
-    contactEmail: 'recruiting@quant-propdesks.com',
-    sector: 'QUANT_TRADING',
-    diagnosedProblem: 'Execution latency bleed and tick drops when streaming multiple exchange WebSocket feeds during macroeconomic volatility.',
-    consequenceOfDelay: 'A 50ms latency drift during high-impact news events (CPI, NFP) turns profitable alpha into negative execution slippage and liquidation cascades.',
-    solvedBySystem: 'ICT Flux high-frequency routing streaming 73+ concurrent live WebSocket feeds with zero-lookahead event sequencing and C FFI bindings to MetaTrader 5.',
-    candidateFlagshipUsed: 'ICT Flux Quant Trading Engine & FIX Protocol Gateways',
-    urgencyHook: 'Your order routing latency is bleeding alpha during market volatility.',
-    recommendedCV: 'Quant',
-  },
-  {
-    id: 'outreach-target-3',
-    company: 'Commodity Analytics & Earth Observation Firms',
-    domain: 'satellite-commodities.com',
-    contactEmail: 'founders@satellite-commodities.com',
-    sector: 'SATELLITE_INTELLIGENCE',
-    diagnosedProblem: 'Reliance on 24-hour delayed terrestrial port reports while maritime AIS spoofing creates supply chain blind spots.',
-    consequenceOfDelay: 'Relying on terrestrial self-reported logistics means your commodity price forecasting is perpetually lagged behind real physical oil and vessel movements.',
-    solvedBySystem: "GOD'S EYE institutional sovereign intelligence platform bridging ESA Copernicus Sentinel-1 SAR & Sentinel-2 optical imagery via OpenCV (maritime vessel density & Hough Circle oil tank fill measurement).",
-    candidateFlagshipUsed: "GOD'S EYE Tier 1 Sovereign Market Intelligence Platform",
-    urgencyHook: 'Your commodity analytics are blind to real-time physical logistics without SAR satellite computer vision.',
-    recommendedCV: 'Quant',
-  },
-  {
-    id: 'outreach-target-4',
-    company: 'High-Scale Video & Creative SaaS Platforms',
-    domain: 'creativesaas-engine.com',
-    contactEmail: 'tech@creativesaas-engine.com',
-    sector: 'HIGH_CONCURRENCY_SAAS',
-    diagnosedProblem: 'Runaway cloud GPU transcoding bills and browser thread blocking during multi-track timeline rendering.',
-    consequenceOfDelay: 'Cloud infrastructure bills scale linearly with active users while browser stutter destroys user retention and organic growth.',
-    solvedBySystem: 'ToonForge browser-native Three.js WebGL 3D animation suite paired with a 700KB TypeScript multi-track timeline engine and distributed Redis Streams cloud queues.',
-    candidateFlagshipUsed: 'ToonForge WebGL & Distributed Video Transcoder SaaS',
-    urgencyHook: 'Your cloud video rendering costs are scaling uncontrollably without decoupled stream queues.',
-    recommendedCV: 'FullStack',
-  },
-  {
-    id: 'outreach-target-5',
-    company: 'Geospatial Transit & Fleet Dispatch Networks',
-    domain: 'fleet-logistics-transit.com',
-    contactEmail: 'cto@fleet-logistics-transit.com',
-    sector: 'GEOSPATIAL_LOGISTICS',
-    diagnosedProblem: 'Fleet positioning drift and high battery/data drain from naive polling of GPS coordinates.',
-    consequenceOfDelay: 'Stale vehicle location feeds cause dispatch misallocations, missed rider pickups, and driver churn.',
-    solvedBySystem: 'Motion OAU transit corridor tracking engine utilizing Supabase real-time pub/sub with Haversine batching algorithms.',
-    candidateFlagshipUsed: 'Motion OAU Real-time Geospatial Corridor Network',
-    urgencyHook: 'Your fleet dispatching is losing accuracy due to un-batched GPS websocket streaming.',
-    recommendedCV: 'FullStack',
-  },
-  {
-    id: 'outreach-target-de-1',
-    company: 'FinTech & Banking Infrastructure (Berlin / Frankfurt)',
-    domain: 'fintech-deutschland.de',
-    contactEmail: 'karriere@fintech-deutschland.de',
-    sector: 'GERMAN_FINTECH',
-    language: 'de',
-    region: 'GERMANY',
-    diagnosedProblem: 'Transaktions-Inkonsistenzen und Double-Spending-Risiken bei hochfrequenten parallelen Webhook-Zahlungsausgleichen.',
-    consequenceOfDelay: 'Ohne striktes Row-Level-Locking führen gleichzeitige Transaktionen zu Ledger-Differenzen und regulatorischen Compliance-Problemen.',
-    solvedBySystem: 'ChopOS deterministisches PostgreSQL Row-Level-Locking (SELECT ... FOR UPDATE) mit automatisierter Treuhand-Multi-Split-Zahlungsabwicklung.',
-    candidateFlagshipUsed: 'ChopOS Merchant POS & Escrow-Betriebssystem',
-    urgencyHook: 'Ihre Zahlungsabwicklung ist bei Spitzenlast ohne Row-Level-Locks anfällig für Race Conditions.',
-    recommendedCV: 'FullStack',
-  },
-  {
-    id: 'outreach-target-de-2',
-    company: 'Cloud Platforms & High-Throughput Microservices (München / Hamburg)',
-    domain: 'cloud-deutschland.de',
-    contactEmail: 'engineering@cloud-deutschland.de',
-    sector: 'GERMAN_CLOUD_SAAS',
-    language: 'de',
-    region: 'GERMANY',
-    diagnosedProblem: 'Latenz-Spitzen und blockierte Event-Loops bei parallelen Echtzeit-Datenströmen.',
-    consequenceOfDelay: 'Unzureichend entkoppelte Stream-Queues führen zu Latenz-Drifts und hohen Infrastrukturkosten.',
-    solvedBySystem: 'Resend Mission Control & Redis Streams entkoppelte Consumer-Group-Architektur mit sub-1ms Event-Verarbeitung.',
-    candidateFlagshipUsed: 'Resend Mission Control & Autonome Telemetrie-Engine',
-    urgencyHook: 'Ihre Microservice-Architektur verliert Durchsatz ohne entkoppelte Stream-Queues.',
-    recommendedCV: 'FullStack',
-  },
-  {
-    id: 'outreach-target-kw-1',
-    company: 'Kuwait Payment Gateways & FinTech Escrow (Kuwait City / GCC)',
-    domain: 'kuwait-fintech.kw',
-    contactEmail: 'tech@kuwait-fintech.kw',
-    sector: 'KUWAIT_GULF_FINTECH',
-    language: 'en',
-    region: 'KUWAIT_GULF',
-    diagnosedProblem: 'Settlement divergence and multi-currency reconciliation latency during high-volume merchant processing.',
-    consequenceOfDelay: 'Without strict row-level transactional isolation, high-volume GCC merchant payments suffer from reconciliation drift and audit discrepancies.',
-    solvedBySystem: 'ChopOS zero-discrepancy PostgreSQL ACID row-level locking with automated multi-split escrow routing.',
-    candidateFlagshipUsed: 'ChopOS Merchant POS & Sovereign Escrow Platform',
-    urgencyHook: 'Your payment escrow reconciliation is vulnerable during high-concurrency peak merchant hours.',
-    recommendedCV: 'FullStack',
-  },
-  {
-    id: 'outreach-target-kw-2',
-    company: 'Gulf Algorithmic Trading & Sovereign Wealth Desks (Kuwait / UAE)',
-    domain: 'gulf-quant.com',
-    contactEmail: 'recruiting@gulf-quant.com',
-    sector: 'GULF_QUANT_PROP',
-    language: 'en',
-    region: 'KUWAIT_GULF',
-    diagnosedProblem: 'Tick processing latency bleed and order execution slippage during high-volatility global market open overlaps.',
-    consequenceOfDelay: 'A 40ms execution lag during market open volatility erodes proprietary trading alpha into execution slippage.',
-    solvedBySystem: "GOD'S EYE algorithmic Two-Key Synthesis trading architecture streaming 73+ concurrent WebSocket feeds with FIX 4.4 and MetaTrader 5 gateways (<100ms execution latency).",
-    candidateFlagshipUsed: "GOD'S EYE Sovereign Market Intelligence & Trading Platform",
-    urgencyHook: 'Your order gateway latency is bleeding alpha during GCC & global market session overlaps.',
-    recommendedCV: 'Quant',
-  },
-];
+/**
+ * IMPORTANT (Stage 1 Anti-Bounce Fix):
+ * Previously this array contained 9 fabricated placeholder domains (e.g. fintech-settlements.com,
+ * quant-propdesks.com, kuwait-fintech.kw) that caused automatic Gmail "Address not found" bounce-backs.
+ * It is intentionally empty by default: proactive outreach ONLY sends to real, user-verified companies
+ * and verified email addresses added via the Custom Target form (and verified via DNS MX before dispatch).
+ */
+export const CURATED_OUTREACH_TARGETS: OutreachTarget[] = [];
 
 export function generateDiagnosticPitch(target: OutreachTarget): DiagnosticPitchPackage {
   const candidate = DEFAULT_CANDIDATE;
@@ -296,37 +177,39 @@ I'm Olumide, a Full-Stack Systems Engineer and Sovereign Architecture Quant. I h
 export function createCustomOutreachTarget(
   company: string,
   domain: string,
+  verifiedEmail: string,
   sector: OutreachSector,
   customProblem?: string
 ): OutreachTarget {
-  let defaultProblem = 'Scalability bottlenecks and high-concurrency data desynchronization.';
-  let defaultConsequence = 'System outages and data loss under sudden market or user traffic surges.';
-  let defaultSolved = "Sovereign high-concurrency systems delivery with Next.js, FastAPI, PostgreSQL row-level locks, and Redis Streams.";
-  let defaultFlagship = "GOD'S EYE & ChopOS Systems Architecture";
+  let defaultProblem = 'Scalability bottlenecks and brittle backend webhook / state handling.';
+  let defaultConsequence = 'Silent state desynchronization, duplicate writes, and hard-to-debug production incidents.';
+  let defaultSolved = 'Full-stack TypeScript (Next.js App Router), Python 3.12 (FastAPI + Pydantic v2), and Supabase/Postgres architectures with HMAC-verified webhooks.';
+  let defaultFlagship = 'Remote Job Hunter & Motion OAU Production Systems';
   let defaultCV: 'FullStack' | 'Quant' = 'FullStack';
 
   if (sector === 'QUANT_TRADING') {
-    defaultProblem = 'Tick lag and slippage during volatile exchange market events.';
-    defaultConsequence = 'Alpha erosion and negative order execution slippage.';
-    defaultSolved = '73+ live WebSocket streaming feeds with C FFI bindings to MT5 and FIX 4.4.';
-    defaultFlagship = "ICT Flux & GOD'S EYE Sovereign Engine";
+    defaultProblem = 'Delayed market signal telemetry and fragmented execution scripts across MetaTrader 5 feeds.';
+    defaultConsequence = 'Missed entries, inconsistent chart telemetry, and manual execution overhead.';
+    defaultSolved = 'Python 3.12 + MetaTrader5 integration paired with interactive lightweight-charts.js dashboards (ict-flux-desk).';
+    defaultFlagship = 'ICT Flux Desk (Python + MetaTrader 5)';
     defaultCV = 'Quant';
   } else if (sector === 'SATELLITE_INTELLIGENCE') {
-    defaultProblem = 'Opaque physical supply chain and maritime port activity tracking.';
-    defaultConsequence = 'Lagged commodity forecasting and reliance on delayed terrestrial reports.';
-    defaultSolved = 'ESA Copernicus Sentinel-1 SAR & Sentinel-2 optical imagery via OpenCV.';
-    defaultFlagship = "GOD'S EYE Sovereign Intelligence Platform";
+    defaultProblem = 'Unstructured async data ingestion and fragile API pipeline validation.';
+    defaultConsequence = 'Pipeline crashes and unverified upstream responses breaking downstream analytics.';
+    defaultSolved = 'Typed async Python 3.12 microservices using FastAPI, Pydantic v2, and httpx.';
+    defaultFlagship = 'AutoCare AI & Lean Sentinel (FastAPI + AsyncIO)';
     defaultCV = 'Quant';
   } else if (sector === 'FINTECH_PAYMENTS') {
-    defaultProblem = 'Double-spending race conditions and settlement reconciliation failures.';
-    defaultConsequence = 'Silent ledger drift and costly escrow disputes.';
-    defaultSolved = 'PostgreSQL SELECT ... FOR UPDATE row-level locks and Paystack split escrow.';
-    defaultFlagship = 'ChopOS Merchant Operating System';
+    defaultProblem = 'Unverified payment webhook handling and inconsistent order status synchronization.';
+    defaultConsequence = 'Spoofed payment callbacks, dropped order updates, and manual reconciliation headaches.';
+    defaultSolved = 'Node.js + Express raw-body HMAC-SHA512 Paystack webhook verification backed by Supabase SQL schemas and Google Sheets sync.';
+    defaultFlagship = 'Skincare & Food Commerce Paystack Backends';
     defaultCV = 'FullStack';
   }
 
   const cleanDomain = domain.toLowerCase().replace(/https?:\/\//, '').split('/')[0].trim();
-  const contactEmail = `founders@${cleanDomain}`;
+  // NEVER guess founders@domain — require an explicitly verified contact email
+  const contactEmail = verifiedEmail.trim().toLowerCase();
 
   return {
     id: `custom-outreach-${Date.now()}`,
@@ -338,7 +221,7 @@ export function createCustomOutreachTarget(
     consequenceOfDelay: defaultConsequence,
     solvedBySystem: defaultSolved,
     candidateFlagshipUsed: defaultFlagship,
-    urgencyHook: `Your architecture is at risk from ${customProblem || defaultProblem}`,
+    urgencyHook: `Engineering note for ${company}: ${customProblem || defaultProblem}`,
     recommendedCV: defaultCV,
   };
 }

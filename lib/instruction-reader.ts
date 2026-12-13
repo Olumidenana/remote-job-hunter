@@ -4,7 +4,7 @@ import { DEFAULT_CANDIDATE } from './profile';
 // Email regex pattern
 const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 
-// Ignored domain emails that are not recruiter emails
+// Ignored domain emails or prefixes that are never real recruiter hiring inboxes
 const IGNORED_EMAILS = [
   'support@arbeitnow.com',
   'contact@arbeitnow.com',
@@ -14,68 +14,66 @@ const IGNORED_EMAILS = [
   'support@remoteok.io',
   'example@domain.com',
   'test@example.com',
+  'noreply@',
+  'no-reply@',
+  'donotreply@',
   'privacy@',
   'terms@',
   'press@',
   'media@',
+  'legal@',
   'w3.org',
 ];
 
 export function analyzeJobInstructions(job: Pick<RemoteJob, 'title' | 'company' | 'description' | 'applyUrl' | 'tags'>): InstructionAnalysis {
-  // Pre-process text to de-obfuscate emails commonly found in HN posts (e.g. "alex [at] startup.io")
+  // ONLY de-obfuscate explicit bracketed/parenthesized obfuscation (e.g. "alex [at] startup [dot] io").
+  // Never replace plain English words " at " or " dot ", which turns prose like "work at stripe.com" into bogus emails.
   const deobfuscated = job.description
-    .replace(/\s*\[at\]\s*|\s*\(at\)\s*|\s+at\s+/gi, '@')
-    .replace(/\s*\[dot\]\s*|\s*\(dot\)\s*|\s+dot\s+/gi, '.');
+    .replace(/\s*(?:\[at\]|\(at\)|\{at\})\s*/gi, '@')
+    .replace(/\s*(?:\[dot\]|\(dot\)|\{dot\})\s*/gi, '.');
 
   const text = `${job.title}\n${job.description}\n${deobfuscated}\n${job.applyUrl}`;
   const detectedInstructions: string[] = [];
   const secretCodeWords: string[] = [];
   const requiredAnswers: { question: string; answer: string }[] = [];
 
-  // 1. Extract direct recipient email if present
+  // 1. Extract ONLY explicit, real recruiter email addresses — NEVER guess jobs@company.com
   let recipientEmail: string | undefined = undefined;
-  let isEmailInferred = false;
-  let emailSource: InstructionAnalysis['emailSource'] = undefined;
+  let emailSource: InstructionAnalysis['emailSource'] = 'FORM_ONLY';
 
-  const matches = text.match(EMAIL_REGEX) || [];
-  for (const m of matches) {
-    const cleanEmail = m.toLowerCase().trim();
-    const isIgnored = IGNORED_EMAILS.some(ign => cleanEmail.includes(ign));
-    if (!isIgnored && cleanEmail.includes('.') && !cleanEmail.endsWith('.')) {
-      recipientEmail = cleanEmail;
-      isEmailInferred = false;
-      emailSource = 'EXPLICIT_BODY';
-      detectedInstructions.push(`Direct hiring email detected in job listing: ${recipientEmail}`);
-      break;
+  // Priority A: Explicit mailto: link in applyUrl
+  if (job.applyUrl && job.applyUrl.toLowerCase().startsWith('mailto:')) {
+    const mailtoAddr = job.applyUrl.replace(/^mailto:/i, '').split('?')[0].trim().toLowerCase();
+    const isIgnored = IGNORED_EMAILS.some(ign => mailtoAddr.includes(ign));
+    if (mailtoAddr && EMAIL_REGEX.test(mailtoAddr) && !isIgnored) {
+      recipientEmail = mailtoAddr;
+      emailSource = 'MAILTO_LINK';
+      detectedInstructions.push(`Verified mailto: application link detected: ${recipientEmail}`);
     }
+    EMAIL_REGEX.lastIndex = 0;
   }
 
-  // If no direct email in text, check if applyUrl is a mailto:
-  if (!recipientEmail && job.applyUrl.startsWith('mailto:')) {
-    recipientEmail = job.applyUrl.replace('mailto:', '').split('?')[0].trim();
-    isEmailInferred = false;
-    emailSource = 'MAILTO_LINK';
-    detectedInstructions.push(`Direct application mailto link detected: ${recipientEmail}`);
-  }
-
-  // If still no direct email, infer the company hiring desk email from company name or ATS slug
+  // Priority B: Explicit email address written in the job listing body
   if (!recipientEmail) {
-    let companySlug = '';
-
-    // Check if applyUrl has ATS company slug (e.g. jobs.lever.co/supabase or boards.greenhouse.io/monzo)
-    const atsMatch = job.applyUrl.match(/(?:lever\.co|greenhouse\.io|ashbyhq\.com|workable\.com)\/([a-zA-Z0-9_\-]+)/i);
-    if (atsMatch && atsMatch[1]) {
-      companySlug = atsMatch[1].toLowerCase().replace(/[^a-z0-9]/g, '');
-    } else if (job.company && !job.company.includes('HN') && !job.company.includes('Unknown')) {
-      companySlug = job.company.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const matches = text.match(EMAIL_REGEX) || [];
+    for (const m of matches) {
+      const cleanEmail = m.toLowerCase().trim();
+      const isIgnored = IGNORED_EMAILS.some(ign => cleanEmail.includes(ign));
+      if (!isIgnored && cleanEmail.includes('.') && !cleanEmail.endsWith('.')) {
+        recipientEmail = cleanEmail;
+        emailSource = 'EXPLICIT_BODY';
+        detectedInstructions.push(`Explicit hiring email found in listing: ${recipientEmail}`);
+        break;
+      }
     }
+  }
 
-    if (companySlug && companySlug.length >= 3) {
-      recipientEmail = `jobs@${companySlug}.com`;
-      isEmailInferred = true;
-      emailSource = 'COMPANY_DOMAIN';
-      detectedInstructions.push(`Company hiring inbox inferred: ${recipientEmail}`);
-    }
+  // If no explicit email exists, route to FORM_ONLY instead of guessing a fake address
+  const applicationRoute: InstructionAnalysis['applicationRoute'] = recipientEmail ? 'DIRECT_EMAIL' : 'FORM_ONLY';
+  if (applicationRoute === 'FORM_ONLY') {
+    detectedInstructions.push(
+      `Web form application required (no explicit recruiter email in listing). Routed to Form Reminder: ${job.applyUrl || 'See job portal'}`
+    );
   }
 
   // 2. Detect Subject Line Directives
@@ -173,15 +171,16 @@ export function analyzeJobInstructions(job: Pick<RemoteJob, 'title' | 'company' 
 
   return {
     recipientEmail,
-    isEmailInferred,
+    isEmailInferred: false,
     emailSource,
+    applicationRoute,
     customSubject,
     secretCodeWords,
     detectedInstructions,
     requiredAnswers,
     recommendedCV,
     recommendedCVFile,
-    hasDirectEmail: !!recipientEmail,
+    hasDirectEmail: applicationRoute === 'DIRECT_EMAIL',
     complianceConfidence: Math.min(confidence, 100),
   };
 }

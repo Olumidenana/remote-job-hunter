@@ -39,9 +39,10 @@ export function OutreachSection({ onDispatched }: OutreachSectionProps) {
   const [copiedPitchId, setCopiedPitchId] = useState<string | null>(null);
 
   // Custom Target Form State
-  const [showCustomForm, setShowCustomForm] = useState(false);
+  const [showCustomForm, setShowCustomForm] = useState(true);
   const [customCompany, setCustomCompany] = useState('');
   const [customDomain, setCustomDomain] = useState('');
+  const [customEmail, setCustomEmail] = useState('');
   const [customSector, setCustomSector] = useState<OutreachSector>('FINTECH_PAYMENTS');
   const [customProblem, setCustomProblem] = useState('');
 
@@ -83,16 +84,18 @@ export function OutreachSection({ onDispatched }: OutreachSectionProps) {
 
   const handleAddCustomTarget = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customCompany || !customDomain) return;
+    if (!customCompany || !customDomain || !customEmail) return;
     const newTarget = createCustomOutreachTarget(
       customCompany,
       customDomain,
+      customEmail,
       customSector,
       customProblem || undefined
     );
     setTargets([newTarget, ...targets]);
     setCustomCompany('');
     setCustomDomain('');
+    setCustomEmail('');
     setCustomProblem('');
     setShowCustomForm(false);
     setExpandedTargetId(newTarget.id);
@@ -165,12 +168,12 @@ export function OutreachSection({ onDispatched }: OutreachSectionProps) {
             <span className="text-xs text-slate-400">Autogenerates tailored diagnostic pitch &amp; CV match</span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
               <label className="text-xs text-slate-400 block mb-1">Company Name</label>
               <input
                 type="text"
-                placeholder="e.g. Monzo, Wintermute, Brex"
+                placeholder="e.g. Paystack, Monzo, Vercel"
                 value={customCompany}
                 onChange={e => setCustomCompany(e.target.value)}
                 required
@@ -181,7 +184,7 @@ export function OutreachSection({ onDispatched }: OutreachSectionProps) {
               <label className="text-xs text-slate-400 block mb-1">Company Website Domain</label>
               <input
                 type="text"
-                placeholder="e.g. monzo.com, wintermute.com"
+                placeholder="e.g. paystack.com"
                 value={customDomain}
                 onChange={e => setCustomDomain(e.target.value)}
                 required
@@ -189,17 +192,28 @@ export function OutreachSection({ onDispatched }: OutreachSectionProps) {
               />
             </div>
             <div>
-              <label className="text-xs text-slate-400 block mb-1">Sector Vulnerability</label>
+              <label className="text-xs text-emerald-300 block mb-1 font-semibold">Verified Contact Email *</label>
+              <input
+                type="email"
+                placeholder="real-hiring-email@company.com"
+                value={customEmail}
+                onChange={e => setCustomEmail(e.target.value)}
+                required
+                className="w-full bg-slate-900 border border-emerald-700/70 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-400 font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400 block mb-1">Sector Focus</label>
               <select
                 value={customSector}
                 onChange={e => setCustomSector(e.target.value as OutreachSector)}
                 className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-red-500"
               >
-                <option value="FINTECH_PAYMENTS">FinTech (Double-Spending & Escrow)</option>
-                <option value="QUANT_TRADING">Quant / Trading (Latency Bleed & Feeds)</option>
-                <option value="SATELLITE_INTELLIGENCE">Satellite & Maritime (SAR OpenCV Blind Spots)</option>
-                <option value="HIGH_CONCURRENCY_SAAS">Heavy SaaS (Transcoding Costs & WebGL)</option>
-                <option value="GEOSPATIAL_LOGISTICS">Geospatial Transit (GPS Corridor Drift)</option>
+                <option value="FINTECH_PAYMENTS">FinTech (Webhooks &amp; Payments)</option>
+                <option value="QUANT_TRADING">Quant / Trading (Python + MT5)</option>
+                <option value="SATELLITE_INTELLIGENCE">Data / Async Python Pipelines</option>
+                <option value="HIGH_CONCURRENCY_SAAS">Full-Stack SaaS (Next.js + FastAPI)</option>
+                <option value="GEOSPATIAL_LOGISTICS">Geospatial / Realtime Apps</option>
               </select>
             </div>
           </div>
@@ -298,6 +312,16 @@ export function OutreachSection({ onDispatched }: OutreachSectionProps) {
       </div>
 
       {/* Target Problem-Solver Grid */}
+      {filteredTargets.length === 0 && (
+        <div className="bg-slate-950/70 border border-emerald-800/50 rounded-xl p-6 text-center space-y-2 mb-4">
+          <div className="text-sm font-bold text-emerald-300">
+            Anti-Bounce Shield Active: Placeholder Outreach Domains Removed
+          </div>
+          <p className="text-xs text-slate-400 max-w-xl mx-auto">
+            Fake placeholder domains were removed so the engine never triggers &ldquo;Address not found&rdquo; bounce-backs on your Gmail. Add a real company with a verified email address above — every address is DNS MX-checked before sending.
+          </p>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {filteredTargets.map(target => {
           const pitch = generateDiagnosticPitch(target);

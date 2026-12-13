@@ -52,7 +52,8 @@ export interface RemoteJob {
 export interface InstructionAnalysis {
   recipientEmail?: string;
   isEmailInferred?: boolean;
-  emailSource?: 'EXPLICIT_BODY' | 'MAILTO_LINK' | 'FOUNDER_POST' | 'COMPANY_DOMAIN';
+  emailSource?: 'EXPLICIT_BODY' | 'MAILTO_LINK' | 'FOUNDER_POST' | 'FORM_ONLY';
+  applicationRoute: 'DIRECT_EMAIL' | 'FORM_ONLY';
   customSubject?: string;
   secretCodeWords: string[];
   detectedInstructions: string[];
@@ -120,7 +121,7 @@ export interface ApplicationPackage {
 export interface ApplicationRecord {
   id: string;
   messageId?: string;
-  type?: 'JOB_APP' | 'OUTREACH';
+  type?: 'JOB_APP' | 'OUTREACH' | 'FORM_REMINDER';
   sector?: string;
   urgencyHook?: string;
   flagshipUsed?: string;
@@ -128,16 +129,40 @@ export interface ApplicationRecord {
   jobId: string;
   company: string;
   jobTitle: string;
-  recipientEmail: string; // The exact email picked for the company
+  recipientEmail: string; // Verified recruiter email, or empty string for FORM_ONLY jobs
   companyEmailPicked?: string;
-  actualDeliveredTo?: string; // Where the email landed (e.g. Company Inbox or Candidate Gmail Sandbox)
-  deliveryMode?: 'LIVE_COMPANY_INBOX' | 'SANDBOX_FORWARD_READY';
-  mailtoUrl?: string; // 1-click native client launcher
+  actualDeliveredTo?: string; // Where the email landed (Company Inbox or Candidate Reminder Inbox)
+  deliveryMode?: 'LIVE_COMPANY_INBOX' | 'SANDBOX_FORWARD_READY' | 'FORM_REMINDER_EMAIL' | 'BLOCKED_INVALID_EMAIL' | 'DELIVERY_FAILED';
+  mailtoUrl?: string; // 1-click native client launcher (only if direct email exists)
+  applyUrl?: string; // Direct web application form URL (for FORM_REMINDER / PORTAL)
+  canonicalJobUrl?: string; // Normalized URL used for strict deduplication
   subject: string;
-  status: 'SENT' | 'QUEUED' | 'PORTAL';
+  status: 'SENT' | 'FORM_REMINDER' | 'FAILED' | 'SKIPPED_DUPLICATE' | 'QUEUED' | 'PORTAL';
   sentAt: string;
   cvAttached: string;
   complianceNotes: string[];
+  mxVerified?: boolean;
+  errorMessage?: string;
+  hookPitch?: string;
+  prewrittenAnswers?: { question: string; answer: string }[];
+}
+
+export interface EngineLogEvent {
+  id: string;
+  timestamp: string;
+  level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
+  category: 'DISPATCH' | 'DEDUP' | 'MX_VERIFY' | 'FORM_REMINDER' | 'STORAGE';
+  company?: string;
+  jobTitle?: string;
+  target?: string;
+  message: string;
+  detail?: string;
+}
+
+export interface StorageHealth {
+  backend: 'SUPABASE' | 'LOCAL_FILE' | 'EPHEMERAL_TMP';
+  isPersistent: boolean;
+  warning?: string;
 }
 
 export interface ScanResult {

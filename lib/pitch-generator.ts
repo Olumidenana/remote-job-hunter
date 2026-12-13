@@ -347,13 +347,13 @@ GitHub: ${candidate.githubUrl}
 LinkedIn: ${candidate.linkedinUrl}`;
   }
 
-  // Recipient email
-  const recipient = instructions.recipientEmail || `careers@${job.company.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`;
+  // Strict policy: NEVER guess careers@company.com. Only use an explicit, verified recruiter email.
+  const recipient = instructions.hasDirectEmail && instructions.recipientEmail ? instructions.recipientEmail : '';
 
-  // Pre-filled mailto URL
+  // Pre-filled mailto URL (only available when an explicit direct email exists)
   const mailSubject = encodeURIComponent(subject);
   const mailBody = encodeURIComponent(fullCoverLetter);
-  const mailtoUrl = `mailto:${recipient}?subject=${mailSubject}&body=${mailBody}`;
+  const mailtoUrl = recipient ? `mailto:${recipient}?subject=${mailSubject}&body=${mailBody}` : '';
 
   return {
     jobId: job.id,

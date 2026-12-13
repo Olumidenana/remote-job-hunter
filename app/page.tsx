@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { RemoteJob, ScanResult, CandidateProfile, ApplicationRecord } from '@/types/job';
+import { RemoteJob, ScanResult, CandidateProfile, ApplicationRecord, EngineLogEvent, StorageHealth } from '@/types/job';
 import { DEFAULT_CANDIDATE } from '@/lib/profile';
 import { CandidateHeader } from '@/components/CandidateHeader';
 import { JobCard } from '@/components/JobCard';
@@ -44,6 +44,9 @@ export default function Home() {
     suspiciousFilteredCount: 0,
   });
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
+  const [engineLogs, setEngineLogs] = useState<EngineLogEvent[]>([]);
+  const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(null);
+  const [outboxInitialTab, setOutboxInitialTab] = useState<'ALL' | 'SENT' | 'FORM_REMINDER' | 'FAILED' | 'LOGS'>('ALL');
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFilter, setSelectedFilter] = useState<'all' | 'night' | 'ransica' | 'hn' | 'direct_email' | 'german' | 'gulf' | 'translated' | 'godseye' | 'urgent' | 'top' | 'nextjs' | 'python'>('all');
@@ -87,23 +90,28 @@ export default function Home() {
       if (data.success) {
         const mergedApps: ApplicationRecord[] = data.applications || applications;
         setApplications(mergedApps);
+        if (Array.isArray(data.logs)) setEngineLogs(data.logs);
+        if (data.storageHealth) setStorageHealth(data.storageHealth);
         try {
           localStorage.setItem('remote_job_hunter_outbox', JSON.stringify(mergedApps));
         } catch {}
 
-        const jobCount = data.jobAppsDispatched ?? (data.dispatchedCount ?? 0);
-        const outCount = data.outreachesDispatched ?? 0;
-        const totalSent = jobCount + outCount;
+        const jobCount = data.jobAppsDispatched ?? 0;
+        const formCount = data.formRemindersCreated ?? 0;
+        const failCount = data.failedCount ?? 0;
 
         setAutoApplyFeedback({
-          success: true,
-          message: data.message || 'Auto-application and strategic outreach cycle dispatched successfully!',
+          success: failCount === 0 || jobCount > 0 || formCount > 0,
+          message: data.message || 'Sweep completed.',
           mode: data.mode,
-          recipient: isTest ? candidate.email : `${totalSent} unique employers (${jobCount} job apps + ${outCount} diagnostic pitches)`,
-          cvAttached: data.cvAttached || (data.dispatchedJobs && data.dispatchedJobs[0]?.cvAttached) || 'Tailored ATS CV Attached',
+          recipient: isTest
+            ? candidate.email
+            : `${jobCount} verified email(s) · ${formCount} Form Reminder(s) · ${failCount} blocked/failed`,
+          cvAttached: data.cvAttached || (data.dispatchedJobs && data.dispatchedJobs[0]?.cvAttached) || 'Tailored PDF CV',
           details: data.notes || (data.record ? [data.record.subject] : []),
         });
       } else {
+        if (Array.isArray(data.logs)) setEngineLogs(data.logs);
         setAutoApplyFeedback({
           success: false,
           message: data.error || 'Failed to execute auto-application cycle.',
@@ -166,6 +174,8 @@ export default function Home() {
 
       if (historyData.success && Array.isArray(historyData.applications)) {
         setApplications(historyData.applications);
+        if (Array.isArray(historyData.logs)) setEngineLogs(historyData.logs);
+        if (historyData.storageHealth) setStorageHealth(historyData.storageHealth);
         try {
           localStorage.setItem('remote_job_hunter_outbox', JSON.stringify(historyData.applications));
         } catch {}
@@ -187,10 +197,32 @@ export default function Home() {
   }, []);
 
   const appliedJobIds = useMemo(() => {
-    return new Set(applications.map(a => a.jobId));
+    return new Set(
+      applications
+        .filter((a) => a.status === 'SENT' || a.status === 'FORM_REMINDER' || a.status === 'PORTAL')
+        .map((a) => a.jobId)
+    );
   }, [applications]);
 
-  const handleApplicationDispatched = async (jobId: string) => {
+  const formReminderCount = useMemo(
+    () => applications.filter((a) => a.status === 'FORM_REMINDER').length,
+    [applications]
+  );
+  const failedDispatchCount = useMemo(
+    () => applications.filter((a) => a.status === 'FAILED').length,
+    [applications]
+  );
+  const verifiedSentCount = useMemo(
+    () => applications.filter((a) => a.status === 'SENT').length,
+    [applications]
+  );
+
+  const openOutboxTab = (tab: 'ALL' | 'SENT' | 'FORM_REMINDER' | 'FAILED' | 'LOGS') => {
+    setOutboxInitialTab(tab);
+    setIsOutboxOpen(true);
+  };
+
+  const handleApplicationDispatched = async (_jobId: string) => {
     try {
       const res = await fetch('/api/apply/history', {
         method: 'POST',
@@ -200,6 +232,8 @@ export default function Home() {
       const data = await res.json();
       if (data.success && Array.isArray(data.applications)) {
         setApplications(data.applications);
+        if (Array.isArray(data.logs)) setEngineLogs(data.logs);
+        if (data.storageHealth) setStorageHealth(data.storageHealth);
         try {
           localStorage.setItem('remote_job_hunter_outbox', JSON.stringify(data.applications));
         } catch {}
@@ -505,27 +539,49 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Master Tracking HUD & Feed Controls */}
+        {/* Master Tracking HUD & Live In-Site Engine Log Strip */}
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 mb-6 shadow-md">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-800">
             <div className="flex flex-wrap items-center gap-3">
               <span className="flex items-center gap-1.5 text-xs font-bold font-mono text-cyan-400 uppercase tracking-wider">
                 <Radio className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
-                Live Application Tracking HUD:
+                Live Engine Audit HUD:
               </span>
-              <span className="text-xs text-slate-300">
-                Total Dispatched: <strong className="text-white font-mono">{applications.length}</strong> ({jobAppCount} Job Apps + {outreachCount} Diagnostic Outreaches)
+              <span className="text-xs text-slate-300 font-mono">
+                Sent: <strong className="text-emerald-400">{verifiedSentCount}</strong> · Form Reminders:{' '}
+                <strong className="text-amber-300">{formReminderCount}</strong> · Failed/Blocked:{' '}
+                <strong className="text-rose-400">{failedDispatchCount}</strong>
               </span>
-              {applications.length > 0 && (
-                <span className="text-[11px] font-mono text-slate-400 flex items-center gap-1">
-                  <Clock className="w-3 h-3 text-slate-500" />
-                  Latest: <span className="text-cyan-300 font-bold">{applications[0].company}</span> ({new Date(applications[0].sentAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })})
+              {storageHealth && (
+                <span
+                  className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                    storageHealth.backend === 'SUPABASE'
+                      ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60'
+                      : storageHealth.backend === 'EPHEMERAL_TMP'
+                      ? 'bg-rose-950/70 text-rose-300 border-rose-700/60'
+                      : 'bg-amber-950/70 text-amber-300 border-amber-700/60'
+                  }`}
+                >
+                  DB: {storageHealth.backend}
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {/* Toggle to Hide Applied Jobs */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => openOutboxTab('FORM_REMINDER')}
+                className="inline-flex items-center gap-1.5 bg-amber-950/60 hover:bg-amber-900/60 text-amber-300 border border-amber-700/60 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer"
+              >
+                <span>Form Reminders ({formReminderCount})</span>
+              </button>
+
+              <button
+                onClick={() => openOutboxTab('LOGS')}
+                className="inline-flex items-center gap-1.5 bg-purple-950/60 hover:bg-purple-900/60 text-purple-300 border border-purple-700/60 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer"
+              >
+                <span>Engine Logs ({engineLogs.length})</span>
+              </button>
+
               <button
                 onClick={() => setHideApplied(!hideApplied)}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer border ${
@@ -533,40 +589,60 @@ export default function Home() {
                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 shadow-sm'
                     : 'bg-slate-800 text-slate-400 hover:text-white border-slate-700'
                 }`}
-                title="Toggle visibility of jobs already applied to"
+                title="Toggle visibility of jobs already applied to or reminded"
               >
                 {hideApplied ? (
                   <>
                     <Eye className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Hiding Applied Jobs ({appliedJobIds.size} Hidden)</span>
+                    <span>Hiding Processed ({appliedJobIds.size})</span>
                   </>
                 ) : (
                   <>
                     <EyeOff className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Hide Already Applied ({appliedJobIds.size})</span>
+                    <span>Hide Processed ({appliedJobIds.size})</span>
                   </>
                 )}
               </button>
-
-              <button
-                onClick={() => setIsOutboxOpen(true)}
-                className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer"
-              >
-                <Send className="w-3.5 h-3.5 text-emerald-400" />
-                <span>View Full Outbox</span>
-              </button>
             </div>
           </div>
 
-          <div className="pt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-            <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-400" />
-              <span>Strict Attachment Policy: Every application attaches verified <strong className="text-amber-300">PDF CV</strong> (never HTML).</span>
+          {storageHealth?.warning && (
+            <div className="mt-2.5 px-3 py-2 rounded-lg bg-amber-950/40 border border-amber-800/50 text-[11px] text-amber-200 font-mono">
+              ⚠️ {storageHealth.warning}
             </div>
-            <div className="text-slate-500 font-mono text-[10px]">
-              Tip: Resend Free sandbox delivers forward-ready drafts to {candidate.email}. Verify a custom domain in Resend for direct employer delivery.
+          )}
+
+          {engineLogs.length > 0 && (
+            <div className="mt-2.5 pt-2.5 border-t border-slate-800/70 space-y-1">
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500">
+                Latest Engine Events (Visible In-Site):
+              </div>
+              {engineLogs.slice(0, 3).map((ev) => (
+                <div key={ev.id} className="text-[11px] font-mono flex items-center justify-between gap-2 text-slate-300">
+                  <span className="truncate">
+                    <span
+                      className={
+                        ev.level === 'SUCCESS'
+                          ? 'text-emerald-400 font-bold'
+                          : ev.level === 'ERROR'
+                          ? 'text-rose-400 font-bold'
+                          : ev.level === 'WARN'
+                          ? 'text-amber-300 font-bold'
+                          : 'text-cyan-400 font-bold'
+                      }
+                    >
+                      [{ev.level}:{ev.category}]
+                    </span>{' '}
+                    {ev.company ? `${ev.company} — ` : ''}
+                    {ev.message}
+                  </span>
+                  <span className="text-[10px] text-slate-500 shrink-0">
+                    {new Date(ev.timestamp).toLocaleTimeString()}
+                  </span>
+                </div>
+              ))}
             </div>
-          </div>
+          )}
         </div>
 
         {/* Job Listings Grid */}
@@ -658,11 +734,14 @@ export default function Home() {
         recipientEmail={candidate.email}
       />
 
-      {/* Applications Outbox Drawer */}
+      {/* Applications Outbox, Form Reminders & Live Logs Drawer */}
       <OutboxDrawer
         isOpen={isOutboxOpen}
         onClose={() => setIsOutboxOpen(false)}
         applications={applications}
+        logs={engineLogs}
+        storageHealth={storageHealth}
+        initialTab={outboxInitialTab}
       />
 
       {/* 30-Day Employment Sprint War Room */}
