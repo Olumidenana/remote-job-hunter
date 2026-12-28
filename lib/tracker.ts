@@ -68,11 +68,17 @@ const IGNORED_DOMAINS = new Set([
   'wellfound.com',
 ]);
 
-const CORPORATE_SUFFIX_REGEX = /\b(inc|incorporated|corp|corporation|llc|ltd|limited|gmbh|ag|technologies|technology|tech|labs|holdings|group|software|solutions|consulting|enterprises|international|global|co)\b/gi;
+const CORPORATE_SUFFIX_REGEX = /\b(inc|incorporated|corp|corporation|llc|ltd|limited|gmbh|ag|k\.?k\.?|kk|pty|pte|bv|sarl|sas|srl|oy|ab|sdn|bhd|technologies|technology|tech|labs|holdings|group|software|solutions|consulting|enterprises|international|global|co)\b/gi;
 
 // Statuses that count as "already applied/processed" for strict deduplication.
+// LOCKED_SENDING prevents concurrent/overlapping runs from double-sending.
 // FAILED records are logged visibly for debugging, but do NOT falsely claim the job was sent.
-const DEDUP_LOCKED_STATUSES = new Set<ApplicationRecord['status']>(['SENT', 'FORM_REMINDER', 'PORTAL']);
+const DEDUP_LOCKED_STATUSES = new Set<ApplicationRecord['status']>([
+  'LOCKED_SENDING',
+  'SENT',
+  'FORM_REMINDER',
+  'PORTAL',
+]);
 
 // In-memory cache & fast lookup sets
 let memoryOutbox: ApplicationRecord[] = [];
@@ -93,6 +99,10 @@ function getSupabaseConfig(): { url: string; key: string } | null {
   return { url, key };
 }
 
+export function isSupabaseConfigured(): boolean {
+  return getSupabaseConfig() !== null;
+}
+
 /**
  * Reports the real persistence status so the dashboard never hides ephemeral storage risks.
  */
@@ -103,19 +113,21 @@ export function getStorageHealth(): StorageHealth {
       isPersistent: true,
     };
   }
+  const hasGmailImap = Boolean(process.env.GMAIL_APP_PASSWORD);
   if (IS_VERCEL) {
     return {
       backend: 'EPHEMERAL_TMP',
-      isPersistent: false,
-      warning:
-        'SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY are not configured on Vercel. Serverless /tmp resets on cold starts — add Supabase env vars so deduplication survives container recycles.',
+      isPersistent: hasGmailImap,
+      warning: hasGmailImap
+        ? 'Supabase is not configured on Vercel. Fail-Closed Gmail Sent-Mail IMAP Guard is protecting against duplicate sends (if IMAP cannot verify, sending is hard-blocked). Add SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for database-level locks.'
+        : 'FAIL-CLOSED: Neither Supabase nor Gmail IMAP is configured on Vercel. Outbound external emails are HARD-BLOCKED until persistent deduplication is connected.',
     };
   }
   return {
     backend: 'LOCAL_FILE',
     isPersistent: true,
     warning:
-      'Running in local persistent JSON mode (data/outbox.json). Add SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY before deploying to cloud/Vercel.',
+      'Running in local persistent JSON mode (data/outbox.json) + Gmail Sent IMAP Guard. Add SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY before deploying to cloud/Vercel.',
   };
 }
 
@@ -618,6 +630,86 @@ export function getApplicationHistory(clientHistory?: ApplicationRecord[]): Appl
   }
 
   return memoryOutbox;
+}
+
+/**
+ * Atomic pre-send reservation lock in Supabase Postgres (if configured).
+ * Inserts a LOCKED_SENDING row BEFORE SMTP is ever called so concurrent requests
+ * or cold-start serverless containers cannot double-send.
+ */
+export async function acquireAtomicSendLock(record: ApplicationRecord): Promise<{
+  supabaseConfigured: boolean;
+  acquired: boolean;
+  duplicateBlocked?: boolean;
+  error?: string;
+}> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) {
+    return { supabaseConfigured: false, acquired: false };
+  }
+
+  const lockRecord: ApplicationRecord = {
+    ...record,
+    status: 'LOCKED_SENDING',
+    canonicalJobUrl: record.canonicalJobUrl || canonicalizeJobUrl(record.applyUrl),
+  };
+
+  const res = await persistRecordToSupabase(lockRecord);
+  if (res.ok) {
+    return { supabaseConfigured: true, acquired: true };
+  }
+  if (res.duplicateBlocked) {
+    return {
+      supabaseConfigured: true,
+      acquired: false,
+      duplicateBlocked: true,
+      error: res.error || 'Duplicate blocked by Supabase UNIQUE lock',
+    };
+  }
+  return {
+    supabaseConfigured: true,
+    acquired: false,
+    error: res.error || 'Supabase unreachable — failing closed to prevent duplicate sends',
+  };
+}
+
+/**
+ * Updates a previously reserved LOCKED_SENDING row in Supabase to its final status (SENT or FAILED).
+ */
+export async function finalizeAtomicSendLock(
+  id: string,
+  finalRecord: ApplicationRecord
+): Promise<void> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return;
+
+  try {
+    await fetch(
+      `${cfg.url}/rest/v1/applications?id=eq.${encodeURIComponent(id)}&user_id=eq.${encodeURIComponent(DEFAULT_USER_ID)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          apikey: cfg.key,
+          Authorization: `Bearer ${cfg.key}`,
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          status: finalRecord.status,
+          message_id: finalRecord.messageId || null,
+          actual_delivered_to: finalRecord.actualDeliveredTo || null,
+          delivery_mode: finalRecord.deliveryMode || null,
+          error_message: finalRecord.errorMessage || null,
+          mx_verified: Boolean(finalRecord.mxVerified),
+          payload: finalRecord,
+          sent_at: finalRecord.sentAt || new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(4500),
+      }
+    );
+  } catch (err) {
+    console.warn('[TRACKER] Could not finalize Supabase lock row:', err);
+  }
 }
 
 /**

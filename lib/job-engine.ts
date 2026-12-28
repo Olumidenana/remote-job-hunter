@@ -5,6 +5,7 @@ import { analyzeJobSafety } from './scam-shield';
 import { detectAndTranslateJob } from './translator';
 import { analyzeATSMatch } from './cv-tailor';
 import { fetchHackerNewsHiringJobs } from './social-feed-engine';
+import { checkSuppression } from './suppression-list';
 
 interface ArbeitnowJob {
   slug: string;
@@ -537,9 +538,12 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
     }
   }
 
-  // Deduplicate
+  // Deduplicate & permanently exclude Do-Not-Contact employers (e.g. Osean Labs K.K.)
   const seen = new Set<string>();
   const uniqueJobs = jobs.filter(job => {
+    if (checkSuppression({ company: job.company, recipientEmail: job.instructions?.recipientEmail, jobUrl: job.applyUrl || job.url }).suppressed) {
+      return false;
+    }
     const key = `${job.title.toLowerCase().trim()}-${job.company.toLowerCase().trim()}`;
     if (seen.has(key)) return false;
     seen.add(key);

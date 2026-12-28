@@ -28,28 +28,35 @@ create table if not exists public.applications (
   created_at timestamptz not null default now()
 );
 
--- Hard database-level deduplication:
--- Mathematically prevents applying twice to the same canonical job URL (for SENT / FORM_REMINDER / PORTAL),
+-- Hard database-level deduplication (including LOCKED_SENDING atomic pre-send lock):
+-- Mathematically prevents applying twice to the same canonical job URL,
 -- while allowing retries if a previous attempt FAILED.
 create unique index if not exists applications_unique_canonical_url_idx
   on public.applications (user_id, canonical_job_url)
   where canonical_job_url is not null
     and canonical_job_url <> ''
-    and status in ('SENT', 'FORM_REMINDER', 'PORTAL');
+    and status in ('LOCKED_SENDING', 'SENT', 'FORM_REMINDER', 'PORTAL');
 
 -- Prevents applying twice to the same normalized company + role title
 create unique index if not exists applications_unique_company_role_idx
   on public.applications (user_id, normalized_company, normalized_title)
   where normalized_company <> ''
     and normalized_title <> ''
-    and status in ('SENT', 'FORM_REMINDER', 'PORTAL');
+    and status in ('LOCKED_SENDING', 'SENT', 'FORM_REMINDER', 'PORTAL');
 
 -- Prevents emailing the same corporate domain twice for active applications
 create unique index if not exists applications_unique_company_domain_idx
   on public.applications (user_id, corporate_domain)
   where corporate_domain is not null
     and corporate_domain <> ''
-    and status in ('SENT', 'FORM_REMINDER', 'PORTAL');
+    and status in ('LOCKED_SENDING', 'SENT', 'FORM_REMINDER', 'PORTAL');
+
+-- Prevents emailing the same exact recipient address twice
+create unique index if not exists applications_unique_recipient_email_idx
+  on public.applications (user_id, recipient_email)
+  where recipient_email is not null
+    and recipient_email <> ''
+    and status in ('LOCKED_SENDING', 'SENT', 'FORM_REMINDER', 'PORTAL');
 
 create index if not exists applications_user_sent_at_idx
   on public.applications (user_id, sent_at desc);

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { OutreachTarget, generateDiagnosticPitch } from '@/lib/outreach-engine';
 import { sendApplicationOnBehalf } from '@/lib/outbound-mailer';
+import { checkSuppression } from '@/lib/suppression-list';
 import {
   recordApplicationAsync,
   isAlreadyApplied,
@@ -25,6 +26,21 @@ export async function POST(req: NextRequest) {
     }
 
     await syncPersistentHistory(undefined, true);
+
+    const sup = checkSuppression({ company: target.company, recipientEmail: target.contactEmail, jobUrl: target.domain });
+    if (sup.suppressed) {
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'DEDUP',
+        company: target.company,
+        target: target.contactEmail,
+        message: sup.reason || 'Suppressed Do-Not-Contact target blocked',
+      });
+      return NextResponse.json(
+        { success: false, suppressed: true, error: sup.reason, logs: getEngineLogs() },
+        { status: 403 }
+      );
+    }
 
     if (isAlreadyApplied(target.id, target.company, undefined, target.contactEmail, target.domain)) {
       const msg = `Duplicate blocked: "${target.company}" (${target.contactEmail}) was already contacted.`;
@@ -106,8 +122,28 @@ export async function POST(req: NextRequest) {
 
     const dispatchResult = await sendApplicationOnBehalf(pseudoJob, applicationPkg, target.contactEmail, 'OUTREACH');
 
+    if (dispatchResult.mode === 'DUPLICATE_BLOCKED' || dispatchResult.mode === 'SUPPRESSED') {
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'DEDUP',
+        company: target.company,
+        target: target.contactEmail,
+        message: dispatchResult.error || 'Duplicate/Suppressed target blocked before sending',
+      });
+      return NextResponse.json(
+        {
+          success: false,
+          duplicateBlocked: dispatchResult.mode === 'DUPLICATE_BLOCKED',
+          suppressed: dispatchResult.mode === 'SUPPRESSED',
+          error: dispatchResult.error || dispatchResult.note,
+          logs: getEngineLogs(),
+        },
+        { status: dispatchResult.mode === 'SUPPRESSED' ? 403 : 409 }
+      );
+    }
+
     const record: ApplicationRecord = {
-      id: `outreach-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: dispatchResult.lockRecordId || `outreach-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       type: 'OUTREACH',
       sector: target.sector,
       urgencyHook: target.urgencyHook,
@@ -136,7 +172,9 @@ export async function POST(req: NextRequest) {
       ],
     };
 
-    await recordApplicationAsync(record);
+    if (!dispatchResult.supabaseLocked) {
+      await recordApplicationAsync(record);
+    }
     await appendEngineLog({
       level: dispatchResult.success ? 'SUCCESS' : 'ERROR',
       category: dispatchResult.mxVerified ? 'DISPATCH' : 'MX_VERIFY',

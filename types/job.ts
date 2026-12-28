@@ -132,12 +132,20 @@ export interface ApplicationRecord {
   recipientEmail: string; // Verified recruiter email, or empty string for FORM_ONLY jobs
   companyEmailPicked?: string;
   actualDeliveredTo?: string; // Where the email landed (Company Inbox or Candidate Reminder Inbox)
-  deliveryMode?: 'LIVE_COMPANY_INBOX' | 'SANDBOX_FORWARD_READY' | 'FORM_REMINDER_EMAIL' | 'BLOCKED_INVALID_EMAIL' | 'DELIVERY_FAILED';
+  deliveryMode?:
+    | 'LIVE_COMPANY_INBOX'
+    | 'SANDBOX_FORWARD_READY'
+    | 'FORM_REMINDER_EMAIL'
+    | 'BLOCKED_INVALID_EMAIL'
+    | 'BLOCKED_DUPLICATE'
+    | 'BLOCKED_NO_PERSISTENT_DEDUP'
+    | 'SUPPRESSED_DNC'
+    | 'DELIVERY_FAILED';
   mailtoUrl?: string; // 1-click native client launcher (only if direct email exists)
   applyUrl?: string; // Direct web application form URL (for FORM_REMINDER / PORTAL)
   canonicalJobUrl?: string; // Normalized URL used for strict deduplication
   subject: string;
-  status: 'SENT' | 'FORM_REMINDER' | 'FAILED' | 'SKIPPED_DUPLICATE' | 'QUEUED' | 'PORTAL';
+  status: 'LOCKED_SENDING' | 'SENT' | 'FORM_REMINDER' | 'FAILED' | 'SKIPPED_DUPLICATE' | 'QUEUED' | 'PORTAL';
   sentAt: string;
   cvAttached: string;
   complianceNotes: string[];

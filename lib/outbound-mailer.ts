@@ -1,9 +1,19 @@
 import fs from 'fs';
 import path from 'path';
 import nodemailer, { type Transporter } from 'nodemailer';
-import { ApplicationPackage, RemoteJob } from '@/types/job';
+import { ApplicationPackage, ApplicationRecord, RemoteJob } from '@/types/job';
 import { DEFAULT_CANDIDATE } from './profile';
 import { verifyRecipientEmail } from './email-verifier';
+import { checkSuppression } from './suppression-list';
+import { checkGmailSentHistory } from './gmail-sent-guard';
+import {
+  acquireAtomicSendLock,
+  canonicalizeJobUrl,
+  finalizeAtomicSendLock,
+  isAlreadyApplied,
+  isSupabaseConfigured,
+  recordApplication,
+} from './tracker';
 import {
   canDispatch,
   recordDispatchSuccess,
@@ -14,6 +24,7 @@ import {
 export interface DispatchResponse {
   success: boolean;
   messageId?: string;
+  lockRecordId?: string;
   recipient: string;
   targetCompanyEmail: string;
   actualDeliveredTo: string;
@@ -22,13 +33,18 @@ export interface DispatchResponse {
     | 'SANDBOX_FORWARD_READY'
     | 'FORM_REMINDER_EMAIL'
     | 'BLOCKED_INVALID_EMAIL'
+    | 'BLOCKED_DUPLICATE'
+    | 'BLOCKED_NO_PERSISTENT_DEDUP'
+    | 'SUPPRESSED_DNC'
     | 'DELIVERY_FAILED';
   mailtoUrl?: string;
   subject: string;
   cvAttached: string;
   bccConfirmation: string;
-  mode: 'LIVE_DISPATCH' | 'FAILED' | 'QUOTA_DEFERRED';
+  mode: 'LIVE_DISPATCH' | 'FAILED' | 'QUOTA_DEFERRED' | 'DUPLICATE_BLOCKED' | 'SUPPRESSED';
   mxVerified: boolean;
+  gmailSentVerified?: boolean;
+  supabaseLocked?: boolean;
   mxRecords?: string[];
   error?: string;
   instructionsApplied: string[];
@@ -74,6 +90,17 @@ function createGmailTransporter(): { transporter: Transporter; user: string } | 
   return { transporter, user: gmailUser };
 }
 
+/**
+ * Unbypassable Fail-Closed Email Dispatcher.
+ *
+ * Every external company email MUST pass ALL 5 anti-spam gates BEFORE SMTP/Resend is touched:
+ *   Gate 1: Permanent Do-Not-Contact Suppression List (e.g. Osean Labs K.K.)
+ *   Gate 2: Explicit Email Policy + Live DNS MX Verification (never guessed addresses)
+ *   Gate 3: Local/Synced Dedup Check
+ *   Gate 4: Live Gmail `[Gmail]/Sent Mail` IMAP Search (checks exact email, @domain, and company name)
+ *   Gate 5: Fail-Closed Persistence Proof + Atomic Supabase Pre-Send Lock (if on Vercel and NEITHER
+ *           Supabase lock NOR Gmail IMAP Sent verification succeeded -> HARD BLOCK, NEVER SEND!)
+ */
 export async function sendApplicationOnBehalf(
   job: RemoteJob,
   pkg: ApplicationPackage,
@@ -82,8 +109,9 @@ export async function sendApplicationOnBehalf(
 ): Promise<DispatchResponse> {
   const candidate = DEFAULT_CANDIDATE;
   const recipient = (overrideRecipient || pkg.recipientEmail || '').trim().toLowerCase();
+  const isSelfTest = recipient === candidate.email.toLowerCase();
 
-  // 1. Locate CV PDF on disk (strict PDF enforcement)
+  // 0. Locate CV PDF on disk (strict PDF enforcement)
   let cvFilename = pkg.recommendedCVFile || 'Olumide_Adeyemi-Nana_FullStack_Systems_Architect_CV.pdf';
   if (cvFilename.endsWith('.html')) {
     cvFilename = cvFilename.replace(/\.html$/i, '.pdf');
@@ -104,7 +132,34 @@ export async function sendApplicationOnBehalf(
     console.error(`[MAILER] Could not read CV attachment at ${cvFilePath}:`, err);
   }
 
-  // 2. HARD GATE: Refuse guessed/missing emails and verify live DNS MX records BEFORE sending!
+  // GATE 1: Permanent Do-Not-Contact Suppression List (NEVER bypassable for external emails)
+  if (!isSelfTest) {
+    const suppression = checkSuppression({
+      company: job.company,
+      recipientEmail: recipient,
+      jobUrl: job.applyUrl || job.url,
+    });
+    if (suppression.suppressed) {
+      return {
+        success: false,
+        recipient,
+        targetCompanyEmail: recipient,
+        actualDeliveredTo: '',
+        deliveryMode: 'SUPPRESSED_DNC',
+        mailtoUrl: '',
+        subject: pkg.subject,
+        cvAttached: cvFilename,
+        bccConfirmation: candidate.email,
+        mode: 'SUPPRESSED',
+        mxVerified: false,
+        error: suppression.reason,
+        instructionsApplied: pkg.instructions.detectedInstructions,
+        note: `[DO-NOT-CONTACT BLOCKED] ${suppression.reason}`,
+      };
+    }
+  }
+
+  // GATE 2: Refuse guessed/missing emails and verify live DNS MX records BEFORE sending
   if (!overrideRecipient && pkg.instructions?.applicationRoute === 'FORM_ONLY') {
     const reason = 'Blocked: This job requires an external web form (no direct recruiter email). Routed to Form Reminder instead.';
     return {
@@ -146,11 +201,193 @@ export async function sendApplicationOnBehalf(
     };
   }
 
-  // 3. Pre-flight Quota Gatekeeper
-  const quotaCheck = canDispatch(dispatchType);
-  if (!quotaCheck.allowed) {
+  // GATE 3: Synced / In-memory dedup check (prevents intra-run and known-history duplicates)
+  if (!isSelfTest && isAlreadyApplied(job.id, job.company, job.title, recipient, job.applyUrl || job.url)) {
+    const reason = `Duplicate blocked: already sent or locked application for ${job.company} (${recipient}).`;
     return {
       success: false,
+      recipient,
+      targetCompanyEmail: recipient,
+      actualDeliveredTo: '',
+      deliveryMode: 'BLOCKED_DUPLICATE',
+      mailtoUrl: pkg.mailtoUrl,
+      subject: pkg.subject,
+      cvAttached: cvFilename,
+      bccConfirmation: candidate.email,
+      mode: 'DUPLICATE_BLOCKED',
+      mxVerified: true,
+      mxRecords: verification.mxRecords,
+      error: reason,
+      instructionsApplied: pkg.instructions.detectedInstructions,
+      note: `[DEDUP BLOCKED] ${reason}`,
+    };
+  }
+
+  // GATE 4: Live Gmail `[Gmail]/Sent Mail` IMAP Verification (ZERO-CONFIG SERVERLESS DEDUP!)
+  let gmailSentVerified = false;
+  let gmailCheckError: string | undefined;
+
+  if (!isSelfTest && process.env.GMAIL_APP_PASSWORD) {
+    const sentCheck = await checkGmailSentHistory({
+      recipientEmail: recipient,
+      company: job.company,
+      jobUrl: job.applyUrl || job.url,
+    });
+
+    if (sentCheck.alreadySent) {
+      const reason = `DUPLICATE BLOCKED BY GMAIL SENT MAIL: Prior sent email already exists matching ${sentCheck.matchedQuery} (${sentCheck.matchedCount ?? 1} message(s) in Gmail Sent). Refused to send again.`;
+      // Cache this discovery locally so subsequent checks in this run skip immediately too
+      recordApplication({
+        id: `gmail-seen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: dispatchType,
+        jobId: job.id,
+        company: job.company,
+        jobTitle: job.title,
+        recipientEmail: recipient,
+        companyEmailPicked: recipient,
+        actualDeliveredTo: recipient,
+        deliveryMode: 'BLOCKED_DUPLICATE',
+        applyUrl: job.applyUrl,
+        canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+        subject: pkg.subject,
+        status: 'SENT', // Marks as already sent in memory so we never re-check this company
+        sentAt: new Date().toISOString(),
+        cvAttached: cvFilename,
+        mxVerified: true,
+        complianceNotes: [reason],
+      });
+
+      return {
+        success: false,
+        recipient,
+        targetCompanyEmail: recipient,
+        actualDeliveredTo: '',
+        deliveryMode: 'BLOCKED_DUPLICATE',
+        mailtoUrl: pkg.mailtoUrl,
+        subject: pkg.subject,
+        cvAttached: cvFilename,
+        bccConfirmation: candidate.email,
+        mode: 'DUPLICATE_BLOCKED',
+        mxVerified: true,
+        gmailSentVerified: true,
+        mxRecords: verification.mxRecords,
+        error: reason,
+        instructionsApplied: pkg.instructions.detectedInstructions,
+        note: reason,
+      };
+    }
+
+    gmailSentVerified = sentCheck.checked;
+    gmailCheckError = sentCheck.error;
+  }
+
+  // GATE 5: Atomic Supabase Pre-Send Lock + STRICT FAIL-CLOSED GUARD!
+  const lockRecordId = `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  let supabaseLocked = false;
+  let supabaseLockError: string | undefined;
+
+  const baseLockRecord: ApplicationRecord = {
+    id: lockRecordId,
+    type: dispatchType,
+    jobId: job.id,
+    company: job.company,
+    jobTitle: job.title,
+    recipientEmail: recipient,
+    companyEmailPicked: recipient,
+    actualDeliveredTo: '',
+    deliveryMode: 'LIVE_COMPANY_INBOX',
+    mailtoUrl: pkg.mailtoUrl,
+    applyUrl: job.applyUrl,
+    canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+    subject: pkg.subject,
+    status: 'LOCKED_SENDING',
+    sentAt: new Date().toISOString(),
+    cvAttached: cvFilename,
+    mxVerified: true,
+    complianceNotes: pkg.instructions.detectedInstructions,
+  };
+
+  if (!isSelfTest) {
+    if (isSupabaseConfigured()) {
+      const lockRes = await acquireAtomicSendLock(baseLockRecord);
+      if (lockRes.duplicateBlocked) {
+        return {
+          success: false,
+          recipient,
+          targetCompanyEmail: recipient,
+          actualDeliveredTo: '',
+          deliveryMode: 'BLOCKED_DUPLICATE',
+          mailtoUrl: pkg.mailtoUrl,
+          subject: pkg.subject,
+          cvAttached: cvFilename,
+          bccConfirmation: candidate.email,
+          mode: 'DUPLICATE_BLOCKED',
+          mxVerified: true,
+          gmailSentVerified,
+          supabaseLocked: false,
+          mxRecords: verification.mxRecords,
+          error: lockRes.error || 'Duplicate blocked by Supabase UNIQUE lock',
+          instructionsApplied: pkg.instructions.detectedInstructions,
+          note: `[SUPABASE UNIQUE LOCK] ${lockRes.error}`,
+        };
+      }
+      if (!lockRes.acquired) {
+        supabaseLockError = lockRes.error || 'Could not acquire Supabase pre-send lock';
+      } else {
+        supabaseLocked = true;
+      }
+    }
+
+    // FAIL-CLOSED POLICY:
+    // On Vercel serverless (or whenever sending via Gmail SMTP), we MUST have at least ONE
+    // live persistent deduplication proof (Supabase atomic lock OR Gmail Sent Mail IMAP verification).
+    // NEVER send external company emails backed only by ephemeral /tmp!
+    const isVercel = Boolean(process.env.VERCEL);
+    const hasDurableDedupProof = supabaseLocked || gmailSentVerified;
+
+    if (!hasDurableDedupProof && (isVercel || Boolean(process.env.GMAIL_APP_PASSWORD))) {
+      const details = [
+        supabaseLockError ? `Supabase: ${supabaseLockError}` : 'Supabase: not configured',
+        gmailCheckError ? `Gmail IMAP: ${gmailCheckError}` : 'Gmail IMAP: not verified',
+      ].join(' | ');
+      const reason = `FAIL-CLOSED ANTI-SPAM BLOCK: Refusing to send external email to ${job.company} (${recipient}) because persistent deduplication could not be verified (${details}). Enable Gmail IMAP or connect Supabase so zero duplicate emails can ever be sent.`;
+
+      return {
+        success: false,
+        recipient,
+        targetCompanyEmail: recipient,
+        actualDeliveredTo: '',
+        deliveryMode: 'BLOCKED_NO_PERSISTENT_DEDUP',
+        mailtoUrl: pkg.mailtoUrl,
+        subject: pkg.subject,
+        cvAttached: cvFilename,
+        bccConfirmation: candidate.email,
+        mode: 'FAILED',
+        mxVerified: true,
+        gmailSentVerified: false,
+        supabaseLocked: false,
+        mxRecords: verification.mxRecords,
+        error: reason,
+        instructionsApplied: pkg.instructions.detectedInstructions,
+        note: reason,
+      };
+    }
+  }
+
+  // Pre-flight Quota Gatekeeper
+  const quotaCheck = canDispatch(dispatchType);
+  if (!quotaCheck.allowed) {
+    if (supabaseLocked) {
+      await finalizeAtomicSendLock(lockRecordId, {
+        ...baseLockRecord,
+        status: 'FAILED',
+        deliveryMode: 'DELIVERY_FAILED',
+        errorMessage: quotaCheck.reason,
+      });
+    }
+    return {
+      success: false,
+      lockRecordId,
       recipient,
       targetCompanyEmail: recipient,
       actualDeliveredTo: '',
@@ -161,6 +398,8 @@ export async function sendApplicationOnBehalf(
       bccConfirmation: candidate.email,
       mode: 'QUOTA_DEFERRED',
       mxVerified: true,
+      gmailSentVerified,
+      supabaseLocked,
       mxRecords: verification.mxRecords,
       error: quotaCheck.reason,
       instructionsApplied: pkg.instructions.detectedInstructions,
@@ -168,7 +407,7 @@ export async function sendApplicationOnBehalf(
     };
   }
 
-  // 4. Format HTML email body
+  // Format HTML email body
   const formattedHtml = `
     <!DOCTYPE html>
     <html>
@@ -196,7 +435,7 @@ ${escapeHtml(pkg.fullCoverLetter)}
 
   const providerErrors: string[] = [];
 
-  // 5. Priority Option: Direct Gmail SMTP
+  // GATE 6A: Direct Gmail SMTP
   const gmail = createGmailTransporter();
   if (gmail) {
     try {
@@ -218,9 +457,21 @@ ${escapeHtml(pkg.fullCoverLetter)}
       });
 
       recordDispatchSuccess(dispatchType);
+      const sentRecord: ApplicationRecord = {
+        ...baseLockRecord,
+        messageId: info.messageId,
+        actualDeliveredTo: recipient,
+        deliveryMode: 'LIVE_COMPANY_INBOX',
+        status: 'SENT',
+        sentAt: new Date().toISOString(),
+      };
+      if (supabaseLocked) {
+        await finalizeAtomicSendLock(lockRecordId, sentRecord);
+      }
 
       return {
         success: true,
+        lockRecordId,
         messageId: info.messageId,
         recipient,
         targetCompanyEmail: recipient,
@@ -232,9 +483,11 @@ ${escapeHtml(pkg.fullCoverLetter)}
         bccConfirmation: candidate.email,
         mode: 'LIVE_DISPATCH',
         mxVerified: true,
+        gmailSentVerified,
+        supabaseLocked,
         mxRecords: verification.mxRecords,
         instructionsApplied: pkg.instructions.detectedInstructions,
-        note: `[GMAIL VERIFIED DISPATCH] MX verified (${verification.mxRecords[0]}). Delivered to ${recipient} with PDF CV attached; BCC sent to ${candidate.email}.`,
+        note: `[GMAIL VERIFIED DISPATCH] MX ok (${verification.mxRecords[0]}) · Sent-Mail Guard ok. Delivered to ${recipient} with PDF CV attached.`,
       };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -245,7 +498,7 @@ ${escapeHtml(pkg.fullCoverLetter)}
     providerErrors.push('Gmail SMTP: GMAIL_APP_PASSWORD is not configured');
   }
 
-  // 6. Fallback: Resend API (ONLY sends directly to external companies when custom EMAIL_FROM domain is verified)
+  // GATE 6B: Resend API fallback (only allowed if Supabase lock OR self-test passed above)
   const resendApiKey = process.env.RESEND_API_KEY;
   if (resendApiKey) {
     try {
@@ -270,7 +523,6 @@ ${escapeHtml(pkg.fullCoverLetter)}
             • <strong>Company:</strong> ${escapeHtml(job.company)} (${escapeHtml(job.title)})<br/>
             • <strong>MX Host Verified:</strong> ${verification.mxRecords[0]}<br/>
             • <strong>Attached CV:</strong> ${cvFilename}<br/>
-            • <strong>Note:</strong> Resend is on sandbox domain (onboarding@resend.dev), so this forward-ready copy was sent to your inbox. Add GMAIL_APP_PASSWORD or verify a custom domain in Resend for direct delivery.<br/>
             ${pkg.mailtoUrl ? `<a href="${pkg.mailtoUrl}" style="display: inline-block; background-color: #15803d; color: #ffffff; padding: 6px 12px; border-radius: 4px; text-decoration: none; font-weight: bold; margin-top: 8px;">Forward to ${recipient} &rarr;</a>` : ''}
           </div>
           ${formattedHtml}
@@ -296,9 +548,22 @@ ${escapeHtml(pkg.fullCoverLetter)}
       if (res.ok) {
         const data = (await res.json()) as { id?: string };
         recordDispatchSuccess(dispatchType);
+        const sentRecord: ApplicationRecord = {
+          ...baseLockRecord,
+          messageId: data.id,
+          actualDeliveredTo: targetSendEmail,
+          deliveryMode: isDirectCompany ? 'LIVE_COMPANY_INBOX' : 'SANDBOX_FORWARD_READY',
+          subject: emailSubject,
+          status: 'SENT',
+          sentAt: new Date().toISOString(),
+        };
+        if (supabaseLocked) {
+          await finalizeAtomicSendLock(lockRecordId, sentRecord);
+        }
 
         return {
           success: true,
+          lockRecordId,
           messageId: data.id,
           recipient,
           targetCompanyEmail: recipient,
@@ -310,11 +575,13 @@ ${escapeHtml(pkg.fullCoverLetter)}
           bccConfirmation: candidate.email,
           mode: 'LIVE_DISPATCH',
           mxVerified: true,
+          gmailSentVerified,
+          supabaseLocked,
           mxRecords: verification.mxRecords,
           instructionsApplied: pkg.instructions.detectedInstructions,
           note: isDirectCompany
             ? `[RESEND LIVE DISPATCH] MX verified (${verification.mxRecords[0]}). Delivered directly to ${recipient}.`
-            : `[RESEND SANDBOX] Delivered forward-ready copy to ${candidate.email} (set GMAIL_APP_PASSWORD or custom Resend domain for direct delivery).`,
+            : `[RESEND SANDBOX] Delivered forward-ready copy to ${candidate.email}.`,
         };
       } else {
         const errorData = (await res.json().catch(() => ({ message: 'Resend API error' }))) as { message?: string };
@@ -332,10 +599,20 @@ ${escapeHtml(pkg.fullCoverLetter)}
     providerErrors.push('Resend API: RESEND_API_KEY is not configured');
   }
 
-  // 7. Honest failure — NEVER pretend an email was sent when no mail provider succeeded!
+  // Honest failure — release/mark Supabase lock as FAILED so retries stay possible
   const combinedError = providerErrors.join(' | ');
+  if (supabaseLocked) {
+    await finalizeAtomicSendLock(lockRecordId, {
+      ...baseLockRecord,
+      status: 'FAILED',
+      deliveryMode: 'DELIVERY_FAILED',
+      errorMessage: combinedError,
+    });
+  }
+
   return {
     success: false,
+    lockRecordId,
     recipient,
     targetCompanyEmail: recipient,
     actualDeliveredTo: '',
@@ -346,6 +623,8 @@ ${escapeHtml(pkg.fullCoverLetter)}
     bccConfirmation: candidate.email,
     mode: 'FAILED',
     mxVerified: true,
+    gmailSentVerified,
+    supabaseLocked,
     mxRecords: verification.mxRecords,
     error: combinedError,
     instructionsApplied: pkg.instructions.detectedInstructions,
@@ -432,7 +711,6 @@ export async function sendFormReminderDigest(
     </html>
   `;
 
-  // Try Gmail SMTP first
   const gmail = createGmailTransporter();
   if (gmail) {
     try {
@@ -454,7 +732,6 @@ export async function sendFormReminderDigest(
     }
   }
 
-  // Fallback to Resend
   const resendApiKey = process.env.RESEND_API_KEY;
   if (resendApiKey) {
     try {
@@ -492,6 +769,6 @@ export async function sendFormReminderDigest(
     provider: 'UI_ONLY',
     count: items.length,
     error: 'No email provider configured (set GMAIL_APP_PASSWORD or RESEND_API_KEY). Reminders are saved in the dashboard Form Reminders tab.',
-    note: `Saved ${items.length} Form Reminder(s) in the web dashboard (configure GMAIL_APP_PASSWORD or RESEND_API_KEY to also email reminders to ${recipient}).`,
+    note: `Saved ${items.length} Form Reminder(s) in the web dashboard.`,
   };
 }

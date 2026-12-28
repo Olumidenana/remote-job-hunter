@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { ApplicationRecord, RemoteJob } from '@/types/job';
 import { generateApplicationPackage } from '@/lib/pitch-generator';
 import { sendApplicationOnBehalf } from '@/lib/outbound-mailer';
+import { checkSuppression } from '@/lib/suppression-list';
 import {
   recordApplicationAsync,
   syncPersistentHistory,
@@ -28,6 +29,23 @@ export async function POST(req: NextRequest) {
 
     const targetEmail = (overrideRecipient || job.instructions?.recipientEmail || '').trim().toLowerCase();
 
+    // Permanent Do-Not-Contact check
+    const sup = checkSuppression({ company: job.company, recipientEmail: targetEmail, jobUrl: job.applyUrl || job.url });
+    if (sup.suppressed) {
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'DEDUP',
+        company: job.company,
+        jobTitle: job.title,
+        target: targetEmail || job.applyUrl,
+        message: sup.reason || 'Suppressed Do-Not-Contact target blocked',
+      });
+      return NextResponse.json(
+        { success: false, suppressed: true, error: sup.reason, logs: getEngineLogs() },
+        { status: 403 }
+      );
+    }
+
     // Strict deduplication check before sending
     if (isAlreadyApplied(job.id, job.company, job.title, targetEmail, job.applyUrl || job.url)) {
       const msg = `Duplicate blocked: you already applied to or logged a reminder for ${job.company} (${job.title}).`;
@@ -48,8 +66,30 @@ export async function POST(req: NextRequest) {
     const pkg = generateApplicationPackage(job);
     const dispatchResult = await sendApplicationOnBehalf(job, pkg, overrideRecipient);
 
+    if (dispatchResult.mode === 'DUPLICATE_BLOCKED' || dispatchResult.mode === 'SUPPRESSED') {
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'DEDUP',
+        company: job.company,
+        jobTitle: job.title,
+        target: dispatchResult.recipient || job.applyUrl,
+        message: dispatchResult.error || 'Duplicate/Suppressed target blocked before sending',
+      });
+      return NextResponse.json(
+        {
+          success: false,
+          duplicateBlocked: dispatchResult.mode === 'DUPLICATE_BLOCKED',
+          suppressed: dispatchResult.mode === 'SUPPRESSED',
+          error: dispatchResult.error || dispatchResult.note,
+          dispatch: dispatchResult,
+          logs: getEngineLogs(),
+        },
+        { status: dispatchResult.mode === 'SUPPRESSED' ? 403 : 409 }
+      );
+    }
+
     const record: ApplicationRecord = {
-      id: `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      id: dispatchResult.lockRecordId || `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       type: 'JOB_APP',
       messageId: dispatchResult.messageId,
       jobId: job.id,
@@ -71,7 +111,9 @@ export async function POST(req: NextRequest) {
       complianceNotes: dispatchResult.instructionsApplied,
     };
 
-    await recordApplicationAsync(record);
+    if (!dispatchResult.supabaseLocked) {
+      await recordApplicationAsync(record);
+    }
     await appendEngineLog({
       level: dispatchResult.success ? 'SUCCESS' : 'ERROR',
       category: dispatchResult.mxVerified ? 'DISPATCH' : 'MX_VERIFY',

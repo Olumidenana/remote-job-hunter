@@ -4,6 +4,7 @@ import { sendDailyDigest } from '@/lib/mailer';
 import { DEFAULT_CANDIDATE } from '@/lib/profile';
 import { generateApplicationPackage } from '@/lib/pitch-generator';
 import { sendApplicationOnBehalf, sendFormReminderDigest, FormReminderItem } from '@/lib/outbound-mailer';
+import { checkSuppression } from '@/lib/suppression-list';
 import {
   recordApplicationAsync,
   isAlreadyApplied,
@@ -36,6 +37,10 @@ function selectDiverseUniqueCompanies(jobs: RemoteJob[], limit: number): RemoteJ
   const sorted = [...jobs].sort((a, b) => b.matchScore - a.matchScore);
 
   for (const job of sorted) {
+    if (checkSuppression({ company: job.company, recipientEmail: job.instructions?.recipientEmail, jobUrl: job.applyUrl || job.url }).suppressed) {
+      continue;
+    }
+
     const cNorm = normalizeCompany(job.company);
     const domain = extractDomain(job.instructions?.recipientEmail) || extractDomain(job.url);
 
@@ -58,37 +63,64 @@ async function handleJobAlert(req: NextRequest) {
   const MAX_EXECUTION_MS = 25000;
 
   try {
-    // 0. Sync persistent database history before touching any job
+    // Optional CRON_SECRET guard
+    if (process.env.CRON_SECRET) {
+      const authHeader = req.headers.get('authorization');
+      const querySecret = req.nextUrl.searchParams.get('secret');
+      if (authHeader !== `Bearer ${process.env.CRON_SECRET}` && querySecret !== process.env.CRON_SECRET) {
+        return NextResponse.json({ success: false, error: 'Unauthorized cron request' }, { status: 401 });
+      }
+    }
+
+    // 0. Sync persistent database history
     await syncPersistentHistory(undefined, true);
     const storageHealth = getStorageHealth();
 
     const scanResult = await fetchRemoteJobs();
     const recipient = req.nextUrl.searchParams.get('email') || DEFAULT_CANDIDATE.email;
+
+    // SAFETY DEFAULT (ANTI-SPAM):
+    // Scheduled cron NEVER emails external companies behind your back unless ALLOW_CRON_AUTO_APPLY=true
+    // is explicitly set AND persistent dedup (Supabase or Gmail Sent Mail IMAP) passes fail-closed checks!
+    const allowAutonomousExternalEmails = process.env.ALLOW_CRON_AUTO_APPLY === 'true';
     const isDigestOnly =
       req.nextUrl.searchParams.get('digestOnly') === '1' ||
       req.nextUrl.searchParams.get('digestOnly') === 'true';
 
     const defaultBatchLimit = process.env.CRON_AUTO_APPLY_LIMIT || '3';
-    const batchLimit = isDigestOnly
-      ? 0
-      : parseInt(req.nextUrl.searchParams.get('limit') || defaultBatchLimit, 10);
+    const batchLimit =
+      isDigestOnly || !allowAutonomousExternalEmails
+        ? 0
+        : parseInt(req.nextUrl.searchParams.get('limit') || defaultBatchLimit, 10);
 
-    // 1. Send Daily Digest to Olumide first
+    // 1. Send Daily Digest to Olumide (filtering out permanently suppressed companies)
+    const safeVisibleJobs = scanResult.matchedJobs.filter(
+      (j) => !checkSuppression({ company: j.company, recipientEmail: j.instructions?.recipientEmail, jobUrl: j.applyUrl || j.url }).suppressed
+    );
+
     const dispatchResult = await sendDailyDigest(
-      scanResult.matchedJobs,
+      safeVisibleJobs,
       scanResult.stats,
       recipient
     );
 
     const autoDispatched: string[] = [];
     const failedDispatches: string[] = [];
+    const blockedDuplicates: string[] = [];
     const formRemindersLogged: string[] = [];
+
+    if (!allowAutonomousExternalEmails && !isDigestOnly) {
+      await appendEngineLog({
+        level: 'INFO',
+        category: 'DEDUP',
+        message: '[CRON SAFE MODE] External auto-emails paused by default (set ALLOW_CRON_AUTO_APPLY=true to opt in). Sent Daily Digest & Form Reminders only.',
+      });
+    }
 
     if (!isDigestOnly && batchLimit > 0) {
       const quota = getQuotaStatus();
 
-      // 2. ONLY auto-email jobs with an EXPLICIT direct email (never guessed!)
-      const directEmailJobs = scanResult.matchedJobs.filter(
+      const directEmailJobs = safeVisibleJobs.filter(
         (j) =>
           j.instructions?.applicationRoute === 'DIRECT_EMAIL' &&
           j.instructions?.hasDirectEmail &&
@@ -108,8 +140,21 @@ async function handleJobAlert(req: NextRequest) {
         const pkg = generateApplicationPackage(job);
         const res = await sendApplicationOnBehalf(job, pkg, undefined, 'JOB_APP');
 
+        if (res.mode === 'DUPLICATE_BLOCKED' || res.mode === 'SUPPRESSED') {
+          blockedDuplicates.push(`${job.company}: ${res.error || res.mode}`);
+          await appendEngineLog({
+            level: 'WARN',
+            category: 'DEDUP',
+            company: job.company,
+            jobTitle: job.title,
+            target: res.recipient,
+            message: `[CRON] ${res.error || 'Duplicate/Suppressed target blocked before sending'}`,
+          });
+          continue;
+        }
+
         const record: ApplicationRecord = {
-          id: `cron-app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          id: res.lockRecordId || `cron-app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           type: 'JOB_APP',
           messageId: res.messageId,
           jobId: job.id,
@@ -131,7 +176,9 @@ async function handleJobAlert(req: NextRequest) {
           complianceNotes: res.instructionsApplied,
         };
 
-        await recordApplicationAsync(record);
+        if (!res.supabaseLocked) {
+          await recordApplicationAsync(record);
+        }
 
         if (res.success) {
           autoDispatched.push(`${job.company} (${job.title}) -> ${res.recipient}`);
@@ -151,65 +198,65 @@ async function handleJobAlert(req: NextRequest) {
             company: job.company,
             jobTitle: job.title,
             target: res.recipient,
-            message: `[CRON] Delivery failed or blocked`,
+            message: `[CRON] Delivery blocked/failed`,
             detail: res.error || res.note,
           });
         }
       }
+    }
 
-      // 3. Collect high-match FORM_ONLY jobs and send Olumide a Form Reminder digest!
-      if (Date.now() - cronStartTime < MAX_EXECUTION_MS) {
-        const formOnlyJobs = scanResult.matchedJobs.filter(
-          (j) =>
-            j.instructions?.applicationRoute === 'FORM_ONLY' &&
-            j.matchScore >= 80 &&
-            j.safety?.riskLevel === 'VERIFIED_SAFE' &&
-            !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
-        );
+    // 3. Form Reminders (sent ONLY to Olumide's own inbox — never spams companies!)
+    if (!isDigestOnly && Date.now() - cronStartTime < MAX_EXECUTION_MS) {
+      const formOnlyJobs = safeVisibleJobs.filter(
+        (j) =>
+          j.instructions?.applicationRoute === 'FORM_ONLY' &&
+          j.matchScore >= 80 &&
+          j.safety?.riskLevel === 'VERIFIED_SAFE' &&
+          !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
+      );
 
-        const formTargets = selectDiverseUniqueCompanies(formOnlyJobs, 5);
-        const reminderItems: FormReminderItem[] = [];
+      const formTargets = selectDiverseUniqueCompanies(formOnlyJobs, 5);
+      const reminderItems: FormReminderItem[] = [];
 
-        for (const job of formTargets) {
-          const pkg = generateApplicationPackage(job);
-          reminderItems.push({ job, pkg });
+      for (const job of formTargets) {
+        const pkg = generateApplicationPackage(job);
+        reminderItems.push({ job, pkg });
 
-          const remRecord: ApplicationRecord = {
-            id: `cron-form-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-            type: 'FORM_REMINDER',
-            jobId: job.id,
-            company: job.company,
-            jobTitle: job.title,
-            recipientEmail: '',
-            actualDeliveredTo: recipient,
-            deliveryMode: 'FORM_REMINDER_EMAIL',
-            applyUrl: job.applyUrl || job.url,
-            canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
-            subject: `Form Apply Reminder: ${job.title} at ${job.company}`,
-            status: 'FORM_REMINDER',
-            sentAt: new Date().toISOString(),
-            cvAttached: pkg.recommendedCVFile,
-            hookPitch: pkg.hookPitch,
-            prewrittenAnswers: pkg.instructions.requiredAnswers,
-            complianceNotes: pkg.instructions.detectedInstructions,
-          };
+        const remRecord: ApplicationRecord = {
+          id: `cron-form-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          type: 'FORM_REMINDER',
+          jobId: job.id,
+          company: job.company,
+          jobTitle: job.title,
+          recipientEmail: '',
+          actualDeliveredTo: recipient,
+          deliveryMode: 'FORM_REMINDER_EMAIL',
+          applyUrl: job.applyUrl || job.url,
+          canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+          subject: `Form Apply Reminder: ${job.title} at ${job.company}`,
+          status: 'FORM_REMINDER',
+          sentAt: new Date().toISOString(),
+          cvAttached: pkg.recommendedCVFile,
+          hookPitch: pkg.hookPitch,
+          prewrittenAnswers: pkg.instructions.requiredAnswers,
+          complianceNotes: pkg.instructions.detectedInstructions,
+        };
 
-          const saved = await recordApplicationAsync(remRecord);
-          if (!saved.duplicateBlocked) {
-            formRemindersLogged.push(`${job.company} (${job.title})`);
-          }
+        const saved = await recordApplicationAsync(remRecord);
+        if (!saved.duplicateBlocked) {
+          formRemindersLogged.push(`${job.company} (${job.title})`);
         }
+      }
 
-        if (reminderItems.length > 0) {
-          const remDispatch = await sendFormReminderDigest(reminderItems, recipient);
-          await appendEngineLog({
-            level: remDispatch.success ? 'SUCCESS' : 'WARN',
-            category: 'FORM_REMINDER',
-            target: recipient,
-            message: `[CRON] ${remDispatch.note}`,
-            detail: remDispatch.error,
-          });
-        }
+      if (reminderItems.length > 0) {
+        const remDispatch = await sendFormReminderDigest(reminderItems, recipient);
+        await appendEngineLog({
+          level: remDispatch.success ? 'SUCCESS' : 'WARN',
+          category: 'FORM_REMINDER',
+          target: recipient,
+          message: `[CRON] ${remDispatch.note}`,
+          detail: remDispatch.error,
+        });
       }
     }
 
@@ -220,10 +267,12 @@ async function handleJobAlert(req: NextRequest) {
         success: true,
         timestamp: new Date().toISOString(),
         recipient,
+        cronExternalAutoApplyEnabled: allowAutonomousExternalEmails,
         storageHealth,
         scannedCount: scanResult.totalScanned,
         highMatchCount: scanResult.stats.highMatchCount,
         autoAppliedJobs: autoDispatched,
+        blockedDuplicates,
         failedDispatches,
         formReminders: formRemindersLogged,
         digestDispatch: {
@@ -238,9 +287,11 @@ async function handleJobAlert(req: NextRequest) {
 
     return NextResponse.json({
       status: 'ok',
+      cronAutoApply: allowAutonomousExternalEmails ? 'enabled' : 'paused_safe_mode',
       storage: storageHealth.backend,
       scanned: scanResult.totalScanned,
       applied: autoDispatched.length,
+      blockedDuplicates: blockedDuplicates.length,
       failed: failedDispatches.length,
       formReminders: formRemindersLogged.length,
       digest: dispatchResult.provider || 'SENT',
