@@ -1,6 +1,7 @@
 import { RemoteJob, ScanResult } from '@/types/job';
 import { DEFAULT_CANDIDATE } from './profile';
 import { generateApplicationPackage } from './pitch-generator';
+import { getEnvVar } from './cf-env';
 import { canDispatch, recordDispatchSuccess, paceResendDispatch, markResendDailyLimitExceeded } from './quota-tracker';
 
 export interface EmailDispatchResult {
@@ -104,7 +105,7 @@ ${pkg.hookPitch}
             ${topJobs.length} New Remote Roles Tailored for You
           </h1>
           <p style="font-size: 14px; color: #94a3b8; margin: 0; line-height: 1.5;">
-            Targeted for <strong style="color: #ffffff;">${candidate.name}</strong> (${candidate.headline}) based on your live GitHub portfolio and GOD'S EYE sovereign architecture.
+            Targeted for <strong style="color: #ffffff;">${candidate.name}</strong> (${candidate.headline}) based on your verified GitHub stack.
           </p>
         </div>
 
@@ -152,8 +153,8 @@ ${pkg.hookPitch}
 }
 
 export async function sendDailyDigest(jobs: RemoteJob[], stats: ScanResult['stats'], targetEmail?: string): Promise<EmailDispatchResult> {
-  const recipient = targetEmail || process.env.JOB_ALERT_EMAIL || DEFAULT_CANDIDATE.email;
-  const resendApiKey = process.env.RESEND_API_KEY;
+  const recipient = targetEmail || getEnvVar('JOB_ALERT_EMAIL') || DEFAULT_CANDIDATE.email;
+  const resendApiKey = getEnvVar('RESEND_API_KEY');
   const htmlContent = buildEmailHtml(jobs, stats);
 
   const quotaCheck = canDispatch('DIGEST');
@@ -179,7 +180,7 @@ export async function sendDailyDigest(jobs: RemoteJob[], stats: ScanResult['stat
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from: process.env.EMAIL_FROM || 'Remote Job Hunter <alerts@resend.dev>',
+          from: getEnvVar('EMAIL_FROM') || 'Remote Job Hunter <onboarding@resend.dev>',
           to: recipient,
           subject: `⚡ ${jobs.length} Remote Job Matches for Olumide (${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' })})`,
           html: htmlContent,

@@ -1,3 +1,4 @@
+import { getEnvVar } from './cf-env';
 import { extractDomain, normalizeCompany } from './tracker';
 
 export interface SuppressionCheckResult {
@@ -7,8 +8,8 @@ export interface SuppressionCheckResult {
 
 /**
  * Permanent Do-Not-Contact (DNC) list.
- * Any company, domain, or email matching these rules is HARD-BLOCKED across all routes,
- * cron jobs, manual sends, and outreach sweeps.
+ * Hard-blocks Osean Labs K.K. and any matching domain/email across ALL routes,
+ * cron triggers, manual sends, and workflow outreach.
  */
 const SUPPRESSED_COMPANY_ROOTS = [
   'osean',
@@ -30,19 +31,14 @@ const SUPPRESSED_DOMAINS = [
   'oceanlabs.io',
 ];
 
-const SUPPRESSED_EMAILS: string[] = [];
-
 function getEnvSuppressedEntries(): string[] {
-  const raw = process.env.SUPPRESSED_TARGETS || '';
+  const raw = getEnvVar('SUPPRESSED_TARGETS') || '';
   return raw
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 }
 
-/**
- * Checks whether a company, email address, or URL is on the permanent Do-Not-Contact list.
- */
 export function checkSuppression(params: {
   company?: string;
   recipientEmail?: string;
@@ -54,7 +50,7 @@ export function checkSuppression(params: {
   const rawCompanyLower = (params.company || '').toLowerCase();
   const envEntries = getEnvSuppressedEntries();
 
-  if (email && (SUPPRESSED_EMAILS.includes(email) || envEntries.includes(email))) {
+  if (email && envEntries.includes(email)) {
     return {
       suppressed: true,
       reason: `Permanent Do-Not-Contact block: email "${email}" is suppressed.`,
@@ -68,11 +64,10 @@ export function checkSuppression(params: {
     if (matchedDomain) {
       return {
         suppressed: true,
-        reason: `Permanent Do-Not-Contact block: domain "${domain}" matches suppressed target "${matchedDomain}".`,
+        reason: `Permanent Do-Not-Contact block: domain "${domain}" matches suppressed employer "${matchedDomain}".`,
       };
     }
 
-    // Also catch domain roots containing suppressed company roots (e.g. oseanlabs.co.jp)
     const domainRoot = domain.replace(/[^a-z0-9]/g, '');
     const matchedRootInDomain = SUPPRESSED_COMPANY_ROOTS.find((root) => domainRoot.includes(root));
     if (matchedRootInDomain) {
@@ -83,11 +78,11 @@ export function checkSuppression(params: {
     }
   }
 
-  if (compNorm) {
+  if (compNorm && compNorm.length >= 4) {
     const matchedCompany = SUPPRESSED_COMPANY_ROOTS.find(
       (root) => compNorm === root || compNorm.includes(root) || root.includes(compNorm)
     );
-    if (matchedCompany && compNorm.length >= 4) {
+    if (matchedCompany) {
       return {
         suppressed: true,
         reason: `Permanent Do-Not-Contact block: company "${params.company}" is permanently suppressed.`,

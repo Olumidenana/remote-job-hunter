@@ -1,5 +1,3 @@
-import dns from 'dns/promises';
-
 export interface EmailVerificationResult {
   valid: boolean;
   email: string;
@@ -8,10 +6,9 @@ export interface EmailVerificationResult {
   reason?: string;
 }
 
-// Strict RFC-safe syntax check (rejects spaces, double dots, invalid TLDs)
-const STRICT_EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+const STRICT_EMAIL_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
-// Non-deliverable, placeholder, or board-support prefixes/domains that must never receive applications
 const BLOCKED_LOCAL_PARTS = new Set([
   'noreply',
   'no-reply',
@@ -25,6 +22,8 @@ const BLOCKED_LOCAL_PARTS = new Set([
   'terms',
   'dmca',
   'unsubscribe',
+  'sentry',
+  'wixpress',
 ]);
 
 const BLOCKED_DOMAINS = new Set([
@@ -35,14 +34,15 @@ const BLOCKED_DOMAINS = new Set([
   'test.com',
   'localhost',
   'w3.org',
-  // Job-board platform support addresses (never hiring desks)
+  'sentry.io',
+  'wixpress.com',
+  'sentry-next.wixpress.com',
   'arbeitnow.com',
   'jobicy.com',
   'remotive.com',
   'remoteok.com',
   'remoteok.io',
   'weworkremotely.com',
-  // Legacy placeholder outreach domains that do not exist
   'fintech-settlements.com',
   'quant-propdesks.com',
   'satellite-commodities.com',
@@ -54,55 +54,79 @@ const BLOCKED_DOMAINS = new Set([
   'gulf-quant.com',
 ]);
 
-// Cache domain MX lookups for 15 minutes inside the running Node process
 const mxCache = new Map<string, { mxRecords: string[]; expiresAt: number; error?: string }>();
 const MX_CACHE_TTL_MS = 15 * 60 * 1000;
 
-async function resolveMxWithTimeout(domain: string, timeoutMs = 3500): Promise<string[]> {
+interface DohAnswer {
+  type?: number;
+  data?: string;
+}
+
+interface DohResponse {
+  Status?: number;
+  Answer?: DohAnswer[];
+}
+
+/**
+ * Resolves DNS MX records via Cloudflare DNS-over-HTTPS (works identically in
+ * Cloudflare Workers edge runtime AND Node.js without Node `dns` dependency).
+ */
+async function resolveMxOverHttps(domain: string, timeoutMs = 4000): Promise<string[]> {
   const cached = mxCache.get(domain);
   if (cached && cached.expiresAt > Date.now()) {
     if (cached.error) throw new Error(cached.error);
     return cached.mxRecords;
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const lookupPromise = dns.resolveMx(domain);
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`DNS MX lookup timed out after ${timeoutMs}ms for ${domain}`)), timeoutMs);
-    });
+    const res = await fetch(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(domain)}&type=MX`,
+      {
+        headers: { Accept: 'application/dns-json' },
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    );
 
-    const records = await Promise.race([lookupPromise, timeoutPromise]);
-    // RFC 7505 Null MX (exchange === '' or '.') explicitly signals domain accepts NO email
-    const validExchanges = (records || [])
-      .filter((r) => r.exchange && r.exchange !== '.' && r.exchange.trim().length > 0)
+    if (!res.ok) {
+      throw new Error(`DoH returned HTTP ${res.status} for ${domain}`);
+    }
+
+    const data = (await res.json()) as DohResponse;
+    // Status 3 = NXDOMAIN (domain does not exist)
+    if (data.Status === 3) {
+      throw new Error(`Domain "${domain}" does not exist (NXDOMAIN)`);
+    }
+
+    const answers = Array.isArray(data.Answer) ? data.Answer : [];
+    const parsed = answers
+      .filter((a) => a.type === 15 && typeof a.data === 'string')
+      .map((a) => {
+        const parts = (a.data || '').trim().split(/\s+/);
+        const priority = parseInt(parts[0] || '10', 10);
+        const exchange = (parts[1] || '').replace(/\.$/, '').toLowerCase();
+        return { priority: Number.isNaN(priority) ? 10 : priority, exchange };
+      })
+      .filter((r) => r.exchange && r.exchange !== '.')
       .sort((a, b) => a.priority - b.priority)
-      .map((r) => r.exchange.toLowerCase());
+      .map((r) => r.exchange);
 
     mxCache.set(domain, {
-      mxRecords: validExchanges,
+      mxRecords: parsed,
       expiresAt: Date.now() + MX_CACHE_TTL_MS,
     });
 
-    return validExchanges;
+    return parsed;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'DNS MX resolution failed';
     mxCache.set(domain, {
       mxRecords: [],
-      expiresAt: Date.now() + 2 * 60 * 1000, // Cache failures briefly (2 mins)
+      expiresAt: Date.now() + 2 * 60 * 1000,
       error: msg,
     });
     throw new Error(msg);
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 
-/**
- * Verifies that a target email is syntactically valid, not a blocked/placeholder address,
- * and that its domain publishes active DNS MX mail servers capable of receiving email.
- * Prevents "Address not found" bounce-backs before SMTP is ever called.
- */
 export async function verifyRecipientEmail(rawEmail?: string): Promise<EmailVerificationResult> {
   const email = (rawEmail || '').trim().toLowerCase();
 
@@ -112,7 +136,7 @@ export async function verifyRecipientEmail(rawEmail?: string): Promise<EmailVeri
       email: '',
       domain: '',
       mxRecords: [],
-      reason: 'No recipient email address present (job requires web form application).',
+      reason: 'No recipient email address present.',
     };
   }
 
@@ -137,13 +161,28 @@ export async function verifyRecipientEmail(rawEmail?: string): Promise<EmailVeri
     };
   }
 
-  if (BLOCKED_LOCAL_PARTS.has(localPart) || localPart.startsWith('noreply') || localPart.startsWith('no-reply')) {
+  // Reject image/asset filenames mistakenly matched by regex (e.g. icon@2x.png)
+  if (/\.(png|jpg|jpeg|gif|svg|webp|ico|css|js)$/i.test(domain)) {
     return {
       valid: false,
       email,
       domain,
       mxRecords: [],
-      reason: `Blocked non-reply mailbox prefix ("${localPart}@...") — cannot accept applications.`,
+      reason: `Rejected non-email asset string ("${email}").`,
+    };
+  }
+
+  if (
+    BLOCKED_LOCAL_PARTS.has(localPart) ||
+    localPart.startsWith('noreply') ||
+    localPart.startsWith('no-reply')
+  ) {
+    return {
+      valid: false,
+      email,
+      domain,
+      mxRecords: [],
+      reason: `Blocked non-reply mailbox prefix ("${localPart}@...").`,
     };
   }
 
@@ -153,19 +192,19 @@ export async function verifyRecipientEmail(rawEmail?: string): Promise<EmailVeri
       email,
       domain,
       mxRecords: [],
-      reason: `Blocked placeholder or job-board domain ("${domain}") — not a verified employer hiring inbox.`,
+      reason: `Blocked placeholder or aggregator domain ("${domain}").`,
     };
   }
 
   try {
-    const mxRecords = await resolveMxWithTimeout(domain);
+    const mxRecords = await resolveMxOverHttps(domain);
     if (mxRecords.length === 0) {
       return {
         valid: false,
         email,
         domain,
         mxRecords: [],
-        reason: `Domain "${domain}" publishes zero active MX records (cannot receive email). Blocked before sending.`,
+        reason: `Domain "${domain}" publishes zero active MX records. Blocked before sending.`,
       };
     }
 
@@ -182,7 +221,7 @@ export async function verifyRecipientEmail(rawEmail?: string): Promise<EmailVeri
       email,
       domain,
       mxRecords: [],
-      reason: `DNS MX verification failed for "${domain}": ${errText}. Blocked before sending to avoid bounce-back.`,
+      reason: `DNS MX verification failed for "${domain}": ${errText}.`,
     };
   }
 }

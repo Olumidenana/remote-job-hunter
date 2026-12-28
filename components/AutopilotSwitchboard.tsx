@@ -3,17 +3,12 @@
 import React, { useState, useEffect } from 'react';
 import {
   Zap,
-  CheckCircle2,
   Briefcase,
   Globe2,
-  ShieldCheck,
   Send,
-  Clock,
-  Sparkles,
   RefreshCw,
-  Mail,
   Flame,
-  ShieldAlert,
+  Database,
 } from 'lucide-react';
 import { QuotaStatus } from '@/lib/quota-tracker';
 
@@ -38,18 +33,18 @@ export function AutopilotSwitchboard({
   onOpenOutbox,
   onOpenWarRoom,
 }: AutopilotSwitchboardProps) {
-  const [inboundAutopilotEnabled, setInboundAutopilotEnabled] = useState(true);
-  const [outreachAutopilotEnabled, setOutreachAutopilotEnabled] = useState(true);
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
+  const [autopilotMode, setAutopilotMode] = useState<string>('ASSISTED');
+  const [d1Connected, setD1Connected] = useState<boolean>(false);
 
   const fetchQuota = async () => {
     try {
       const res = await fetch('/api/quota/status');
       if (res.ok) {
         const data = await res.json();
-        if (data.quota) {
-          setQuota(data.quota);
-        }
+        if (data.quota) setQuota(data.quota);
+        if (data.autopilotMode) setAutopilotMode(data.autopilotMode);
+        setD1Connected(Boolean(data.d1Connected));
       }
     } catch {
       // Ignore network errors
@@ -69,24 +64,27 @@ export function AutopilotSwitchboard({
 
   return (
     <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/80 border-2 border-cyan-500/30 rounded-2xl p-5 sm:p-6 mb-8 shadow-2xl relative overflow-hidden">
-      {/* Top Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div>
           <div className="flex flex-wrap items-center gap-2 mb-1">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-xs font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              DUAL-RUNNER CLOUD DAEMON ARMED
+              CLOUDFLARE CRON ARMED (3x/DAY · 09:00, 13:00, 17:00 WAT)
             </span>
-            <span className="text-xs font-mono text-slate-400">
-              • Vercel Cron: 07:00 UTC daily + On-Demand Multi-Runner Sweeps
+            <span className="inline-flex items-center gap-1 text-xs font-mono text-cyan-300 bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800/60">
+              <Database className="w-3 h-3" />
+              {d1Connected ? 'Cloudflare D1 Live' : 'Local Mode'}
+            </span>
+            <span className="text-xs font-mono text-amber-300">
+              • Mode: {autopilotMode === 'AUTO' ? 'FULL AUTO' : 'ASSISTED (3-Day Review Queue)'}
             </span>
           </div>
           <h2 className="text-lg sm:text-xl font-black text-white flex items-center gap-2">
             <Zap className="w-5 h-5 text-cyan-400" />
-            Autonomous Dual-Engine Autopilot Switchboard
+            Dual-Track Income Engine (Workflow-Gap SMBs + Remote Dev Jobs)
           </h2>
           <p className="text-xs sm:text-sm text-slate-300 max-w-2xl mt-0.5">
-            Strict 100% Unique Company Shield active. Sweeps simultaneously dispatch tailored ATS applications and proactive problem-solver diagnostic pitches without duplicate sends.
+            Track A scouts real businesses with verifiable website gaps and drafts short human pitches in your voice. Track B filters honest remote engineering roles matching your real 5 stacks.
           </p>
         </div>
 
@@ -96,7 +94,7 @@ export function AutopilotSwitchboard({
             className="inline-flex items-center gap-1.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 px-3.5 py-2 rounded-xl text-xs font-black transition cursor-pointer shadow-md"
           >
             <Flame className="w-3.5 h-3.5" />
-            Sprint Blueprint
+            Sprint Plan
           </button>
 
           <button
@@ -104,7 +102,7 @@ export function AutopilotSwitchboard({
             className="inline-flex items-center gap-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer"
           >
             <Send className="w-3.5 h-3.5 text-emerald-400" />
-            Master Outbox ({totalApplied})
+            Outbox &amp; Logs ({totalApplied})
           </button>
 
           <button
@@ -113,134 +111,69 @@ export function AutopilotSwitchboard({
             className="inline-flex items-center gap-1.5 bg-gradient-to-r from-cyan-400 to-blue-500 hover:from-cyan-300 hover:to-blue-400 text-slate-950 px-4 py-2 rounded-xl text-xs font-black transition cursor-pointer shadow-lg shadow-cyan-500/20 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRunningCycle ? 'animate-spin' : ''}`} />
-            {isRunningCycle ? 'Executing Dual Sweep...' : (quota?.isHardCapped ? 'Daily Limit Reached' : '⚡ Trigger On-Demand Dual Sweep')}
+            {isRunningCycle ? 'Running Job Sweep...' : 'Run Job Sweep Now'}
           </button>
         </div>
       </div>
 
-      {/* Daily Quota Guard Meter */}
       <div className="my-4 p-3 bg-slate-950/90 border border-slate-800 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
         <div className="flex items-center gap-2.5">
-          <span className={`w-2.5 h-2.5 rounded-full ${quota?.isHardCapped ? 'bg-amber-500 animate-ping' : 'bg-cyan-400 animate-pulse'}`} />
-          <span className="text-slate-300 font-bold">DAILY RESEND QUOTA GUARD:</span>
+          <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
+          <span className="text-slate-300 font-bold">DAILY DELIVERABILITY GUARD:</span>
           <span className="text-cyan-300 font-black">
-            {quota?.totalSent ?? 0} / {quota?.dailyLimit ?? 90} EMAILS TODAY
-          </span>
-          <span className="text-slate-400 text-[11px]">
-            ({quota?.remainingTotal ?? 90} remaining before auto-queue)
+            {quota?.totalSent ?? 0} / 15 SAFE DAILY CAP
           </span>
         </div>
 
         <div className="flex items-center gap-3.5 text-[11px]">
           <span className="text-slate-400">
-            Job Apps Sent: <strong className="text-emerald-400">{jobAppCount}</strong> ({quota?.jobAppCount ?? 0}/{quota?.jobAppBudget ?? 60} today)
+            Job Apps: <strong className="text-emerald-400">{jobAppCount}</strong> ({quota?.jobAppCount ?? 0} today)
           </span>
           <span className="text-slate-700">•</span>
           <span className="text-slate-400">
-            Outreaches Sent: <strong className="text-purple-400">{outreachCount}</strong> ({quota?.outreachCount ?? 0}/{quota?.outreachBudget ?? 30} today)
-          </span>
-          <span className="text-slate-700">•</span>
-          <span className="text-slate-500">
-            Resets at 00:00 UTC
+            Business Outreach: <strong className="text-purple-400">{outreachCount}</strong> ({quota?.outreachCount ?? 0} today)
           </span>
         </div>
       </div>
 
-      {/* Dual Runner Switchboard Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-        
-        {/* Runner 1: Inbound Job Hunter */}
-        <div className={`p-4 rounded-xl border transition ${
-          inboundAutopilotEnabled
-            ? 'bg-slate-950/80 border-cyan-500/40'
-            : 'bg-slate-950/40 border-slate-800 opacity-60'
-        }`}>
-          <div className="flex items-start justify-between gap-3 mb-2">
-            <div className="flex items-center gap-2">
-              <div className="p-2 bg-cyan-500/10 border border-cyan-500/20 rounded-lg text-cyan-400">
-                <Briefcase className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <span>Runner 1: Inbound Remote Job Hunter</span>
-                  <span className="text-[10px] px-2 py-0.2 rounded bg-cyan-950 text-cyan-300 border border-cyan-800">
-                    {jobAppCount} Dispatched
-                  </span>
-                </h3>
-                <span className="text-[11px] font-mono text-cyan-300">
-                  Scanning 330+ live listings across 4 global networks
-                </span>
-              </div>
+        <div className="p-4 rounded-xl border bg-slate-950/80 border-emerald-500/40">
+          <div className="flex items-center gap-2 mb-2">
+            <div className="p-2 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-emerald-400">
+              <Globe2 className="w-4 h-4" />
             </div>
-
-            <button
-              onClick={() => setInboundAutopilotEnabled(!inboundAutopilotEnabled)}
-              className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-bold transition cursor-pointer border ${
-                inboundAutopilotEnabled
-                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
-              }`}
-            >
-              {inboundAutopilotEnabled ? '● RUNNER 1 ACTIVE' : 'PAUSED'}
-            </button>
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Track A: Automated Business Workflow-Gap Scout
+              </h3>
+              <span className="text-[11px] font-mono text-emerald-300">
+                Fastest Cash Path · Real Site Audits + Workers AI Human Pitches
+              </span>
+            </div>
           </div>
-
-          <p className="text-xs text-slate-400 mb-3 leading-relaxed">
-            Evaluates job listings against GOD&apos;S EYE, ChopOS, and ICT Flux. Picks only 100% unique companies, detects recruiter direct emails, and auto-dispatches tailored ATS CVs with secret codewords.
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Discovers real SMBs (food brands, salons, clinics, auto shops, UK/US SMBs), audits live websites for manual WhatsApp/booking/checkout gaps, and queues personalized emails ready to send in 1 click.
           </p>
-
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 border-t border-slate-800/80 pt-2">
-            <span>Catalogue: <strong className="text-white">{totalJobsScanned} Jobs Indexed</strong></span>
-            <span className="text-emerald-400 font-bold">1 Company = 1 Application Max</span>
-          </div>
         </div>
 
-        {/* Runner 2: Proactive Problem-Solver Outreach */}
-        <div className={`p-4 rounded-xl border transition ${
-          outreachAutopilotEnabled
-            ? 'bg-slate-950/80 border-purple-500/40'
-            : 'bg-slate-950/40 border-slate-800 opacity-60'
-        }`}>
-          <div className="flex items-start justify-between gap-3 mb-2">
-            <div className="flex items-center gap-2">
-              <div className="p-2 bg-purple-500/10 border border-purple-500/20 rounded-lg text-purple-400">
-                <Globe2 className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <span>Runner 2: Proactive Problem-Solver Outreach</span>
-                  <span className="text-[10px] px-2 py-0.2 rounded bg-purple-950 text-purple-300 border border-purple-800">
-                    {outreachCount} Dispatched
-                  </span>
-                </h3>
-                <span className="text-[11px] font-mono text-purple-300">
-                  Targeting FinTech, Quant, Defense, Cloud SaaS &amp; Transit
-                </span>
-              </div>
+        <div className="p-4 rounded-xl border bg-slate-950/80 border-cyan-500/40">
+          <div className="flex items-center gap-2 mb-2">
+            <div className="p-2 bg-cyan-500/10 border border-cyan-500/20 rounded-lg text-cyan-400">
+              <Briefcase className="w-4 h-4" />
             </div>
-
-            <button
-              onClick={() => setOutreachAutopilotEnabled(!outreachAutopilotEnabled)}
-              className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-bold transition cursor-pointer border ${
-                outreachAutopilotEnabled
-                  ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
-              }`}
-            >
-              {outreachAutopilotEnabled ? '● RUNNER 2 ACTIVE' : 'PAUSED'}
-            </button>
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Track B: Cleaned Remote Engineering Scout
+              </h3>
+              <span className="text-[11px] font-mono text-cyan-300">
+                {totalJobsScanned} Filtered Dev Roles (Closed/Sales/Mismatched Removed)
+              </span>
+            </div>
           </div>
-
-          <p className="text-xs text-slate-400 mb-3 leading-relaxed">
-            Diagnoses critical architectural vulnerabilities (double-spending, latency bleed, SAR satellite blind spots), drafts high-urgency diagnostic pitches, and proves Olumide&apos;s production fixes.
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Scores strictly against TypeScript, Next.js, React, Node/Express, Python/FastAPI, Supabase, and Cloudflare Workers — with short, honest cover letters that match your real GitHub code.
           </p>
-
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 border-t border-slate-800/80 pt-2">
-            <span>Targets: <strong className="text-white">5 Global Verticals</strong></span>
-            <span className="text-purple-400 font-bold">Included in Every Sweep</span>
-          </div>
         </div>
-
       </div>
     </div>
   );

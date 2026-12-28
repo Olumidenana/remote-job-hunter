@@ -1,18 +1,16 @@
-import fs from 'fs';
-import path from 'path';
-import nodemailer, { type Transporter } from 'nodemailer';
 import { ApplicationPackage, ApplicationRecord, RemoteJob } from '@/types/job';
 import { DEFAULT_CANDIDATE } from './profile';
 import { verifyRecipientEmail } from './email-verifier';
+import { getCloudflareEnv, getEnvVar } from './cf-env';
 import { checkSuppression } from './suppression-list';
-import { checkGmailSentHistory } from './gmail-sent-guard';
+import { d1IsSuppressed } from './d1-client';
 import {
   acquireAtomicSendLock,
   canonicalizeJobUrl,
+  extractDomain,
   finalizeAtomicSendLock,
   isAlreadyApplied,
-  isSupabaseConfigured,
-  recordApplication,
+  normalizeCompany,
 } from './tracker';
 import {
   canDispatch,
@@ -25,6 +23,7 @@ export interface DispatchResponse {
   success: boolean;
   messageId?: string;
   lockRecordId?: string;
+  lockedInDb?: boolean;
   recipient: string;
   targetCompanyEmail: string;
   actualDeliveredTo: string;
@@ -43,8 +42,6 @@ export interface DispatchResponse {
   bccConfirmation: string;
   mode: 'LIVE_DISPATCH' | 'FAILED' | 'QUOTA_DEFERRED' | 'DUPLICATE_BLOCKED' | 'SUPPRESSED';
   mxVerified: boolean;
-  gmailSentVerified?: boolean;
-  supabaseLocked?: boolean;
   mxRecords?: string[];
   error?: string;
   instructionsApplied: string[];
@@ -66,41 +63,284 @@ export interface FormReminderDispatchResult {
 }
 
 function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function createGmailTransporter(): { transporter: Transporter; user: string } | null {
-  const gmailAppPassword = process.env.GMAIL_APP_PASSWORD;
-  const gmailUser = process.env.GMAIL_USER || DEFAULT_CANDIDATE.email;
-  if (!gmailAppPassword) return null;
+async function tryReadCvBase64(cvFilename: string): Promise<{ filename: string; base64?: string }> {
+  let targetFile = cvFilename || DEFAULT_CANDIDATE.cvFiles.fullStack.filename;
+  if (targetFile.endsWith('.html')) {
+    targetFile = targetFile.replace(/\.html$/i, '.pdf');
+  }
 
-  const transporter = nodemailer.createTransport({
-    host: 'smtp.gmail.com',
-    port: 465,
-    secure: true,
-    auth: {
-      user: gmailUser,
-      pass: gmailAppPassword.replace(/\s+/g, ''),
-    },
-  });
+  // On Node.js local runtime, read PDF from public/cv; on Workers edge, fetch from public asset URL if available
+  try {
+    const fsMod = await import('fs');
+    const pathMod = await import('path');
+    const fullPath = pathMod.join(process.cwd(), 'public', 'cv', targetFile);
+    if (fsMod.existsSync(fullPath)) {
+      return { filename: targetFile, base64: fsMod.readFileSync(fullPath).toString('base64') };
+    }
+  } catch {
+    // Running inside Cloudflare Workers edge isolate without local fs
+  }
 
-  return { transporter, user: gmailUser };
+  const appUrl = getEnvVar('NEXT_PUBLIC_APP_URL') || 'https://remote-job-hunter.olumidenana.workers.dev';
+  try {
+    const res = await fetch(`${appUrl.replace(/\/+$/, '')}/cv/${encodeURIComponent(targetFile)}`, {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.ok) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < buf.length; i++) {
+        binary += String.fromCharCode(buf[i]);
+      }
+      return { filename: targetFile, base64: btoa(binary) };
+    }
+  } catch {
+    // Continue without PDF attachment if unreachable
+  }
+
+  return { filename: targetFile };
+}
+
+async function trySendViaGmailSmtp(mail: {
+  to: string;
+  bcc?: string;
+  subject: string;
+  html: string;
+  text: string;
+  attachments?: Array<{ filename: string; content: string; encoding?: string }>;
+}): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  const gmailAppPassword = getEnvVar('GMAIL_APP_PASSWORD');
+  const gmailUser = getEnvVar('GMAIL_USER') || DEFAULT_CANDIDATE.email;
+  if (!gmailAppPassword) {
+    return { ok: false, error: 'GMAIL_APP_PASSWORD is not configured' };
+  }
+
+  try {
+    const nodemailer = (await import('nodemailer')).default;
+    const transporter = nodemailer.createTransport({
+      host: 'smtp.gmail.com',
+      port: 465,
+      secure: true,
+      auth: {
+        user: gmailUser,
+        pass: gmailAppPassword.replace(/\s+/g, ''),
+      },
+    });
+
+    const info = await transporter.sendMail({
+      from: `"${DEFAULT_CANDIDATE.name}" <${gmailUser}>`,
+      to: mail.to,
+      bcc: mail.bcc,
+      subject: mail.subject,
+      html: mail.html,
+      text: mail.text,
+      attachments: (mail.attachments || []).map((a) => ({
+        filename: a.filename,
+        content: a.content,
+        encoding: 'base64',
+      })),
+    });
+
+    return { ok: true, messageId: info.messageId };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Gmail SMTP: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function trySendViaResend(mail: {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  attachments?: Array<{ filename: string; content: string }>;
+}): Promise<{
+  ok: boolean;
+  messageId?: string;
+  actualDeliveredTo?: string;
+  isDirectCompany?: boolean;
+  error?: string;
+}> {
+  const resendApiKey = getEnvVar('RESEND_API_KEY');
+  if (!resendApiKey) {
+    return { ok: false, error: 'RESEND_API_KEY is not configured' };
+  }
+
+  try {
+    await paceResendDispatch(650);
+
+    const senderEmail = getEnvVar('EMAIL_FROM') || 'Olumide Adeyemi-Nana <onboarding@resend.dev>';
+    const isSandbox = senderEmail.includes('resend.dev');
+    const targetSendEmail = isSandbox ? DEFAULT_CANDIDATE.email : mail.to;
+    const isDirectCompany = !isSandbox && targetSendEmail === mail.to;
+
+    const finalSubject = isDirectCompany
+      ? mail.subject
+      : `[FORWARD-READY] To: ${mail.to} — ${mail.subject}`;
+
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: senderEmail,
+        to: targetSendEmail,
+        reply_to: DEFAULT_CANDIDATE.email,
+        subject: finalSubject,
+        html: mail.html,
+        text: mail.text,
+        attachments: mail.attachments || [],
+      }),
+    });
+
+    if (res.ok) {
+      const data = (await res.json()) as { id?: string };
+      return {
+        ok: true,
+        messageId: data.id,
+        actualDeliveredTo: targetSendEmail,
+        isDirectCompany,
+      };
+    }
+
+    const errData = (await res.json().catch(() => ({ message: `HTTP ${res.status}` }))) as {
+      message?: string;
+    };
+    const errMsg = errData.message || `HTTP ${res.status}`;
+    if (res.status === 429 || errMsg.toLowerCase().includes('quota') || errMsg.toLowerCase().includes('limit')) {
+      markResendDailyLimitExceeded();
+    }
+    return { ok: false, error: `Resend API (${res.status}): ${errMsg}` };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Resend API: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 /**
- * Unbypassable Fail-Closed Email Dispatcher.
- *
- * Every external company email MUST pass ALL 5 anti-spam gates BEFORE SMTP/Resend is touched:
- *   Gate 1: Permanent Do-Not-Contact Suppression List (e.g. Osean Labs K.K.)
- *   Gate 2: Explicit Email Policy + Live DNS MX Verification (never guessed addresses)
- *   Gate 3: Local/Synced Dedup Check
- *   Gate 4: Live Gmail `[Gmail]/Sent Mail` IMAP Search (checks exact email, @domain, and company name)
- *   Gate 5: Fail-Closed Persistence Proof + Atomic Supabase Pre-Send Lock (if on Vercel and NEITHER
- *           Supabase lock NOR Gmail IMAP Sent verification succeeded -> HARD BLOCK, NEVER SEND!)
+ * Sends a clean, plain-looking 1-on-1 email for personalized Workflow-Gap business outreach.
+ * Avoids heavy marketing HTML templates so it lands in Primary Inbox.
  */
+export async function sendPlainPersonalOutreach(params: {
+  recipientEmail: string;
+  subject: string;
+  textBody: string;
+  companyName: string;
+}): Promise<{
+  success: boolean;
+  messageId?: string;
+  mxVerified: boolean;
+  error?: string;
+  note: string;
+}> {
+  const recipient = params.recipientEmail.trim().toLowerCase();
+
+  // Permanent Do-Not-Contact suppression gate (code + D1)
+  const codeSup = checkSuppression({ company: params.companyName, recipientEmail: recipient });
+  if (codeSup.suppressed) {
+    return {
+      success: false,
+      mxVerified: false,
+      error: codeSup.reason,
+      note: `[DO-NOT-CONTACT BLOCKED] ${codeSup.reason}`,
+    };
+  }
+  const d1Sup = await d1IsSuppressed({
+    company: params.companyName,
+    normalizedCompany: normalizeCompany(params.companyName),
+    recipientEmail: recipient,
+    corporateDomain: extractDomain(recipient),
+  });
+  if (d1Sup.suppressed) {
+    return {
+      success: false,
+      mxVerified: false,
+      error: d1Sup.reason,
+      note: `[D1 DO-NOT-CONTACT BLOCKED] ${d1Sup.reason}`,
+    };
+  }
+
+  const verification = await verifyRecipientEmail(recipient);
+  if (!verification.valid) {
+    return {
+      success: false,
+      mxVerified: false,
+      error: verification.reason || 'Email failed DNS MX check',
+      note: `[MX BLOCKED] ${verification.reason}`,
+    };
+  }
+
+  const quotaCheck = canDispatch('OUTREACH');
+  if (!quotaCheck.allowed) {
+    return {
+      success: false,
+      mxVerified: true,
+      error: quotaCheck.reason,
+      note: `[QUOTA GUARD] ${quotaCheck.reason}`,
+    };
+  }
+
+  const cleanHtml = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 14px; line-height: 1.55; color: #111827; white-space: pre-wrap;">${escapeHtml(
+    params.textBody
+  )}</div>`;
+
+  // Priority 1 on Cloudflare Workers: Resend HTTP API
+  const resend = await trySendViaResend({
+    to: recipient,
+    subject: params.subject,
+    html: cleanHtml,
+    text: params.textBody,
+  });
+
+  if (resend.ok) {
+    recordDispatchSuccess('OUTREACH');
+    return {
+      success: true,
+      messageId: resend.messageId,
+      mxVerified: true,
+      note: resend.isDirectCompany
+        ? `Delivered via Resend directly to ${recipient}`
+        : `Delivered forward-ready draft to ${DEFAULT_CANDIDATE.email} (verify a custom domain in Resend for direct cold sends)`,
+    };
+  }
+
+  // Priority 2 (Node.js runtime): Gmail SMTP
+  const gmail = await trySendViaGmailSmtp({
+    to: recipient,
+    bcc: DEFAULT_CANDIDATE.email,
+    subject: params.subject,
+    html: cleanHtml,
+    text: params.textBody,
+  });
+
+  if (gmail.ok) {
+    recordDispatchSuccess('OUTREACH');
+    return {
+      success: true,
+      messageId: gmail.messageId,
+      mxVerified: true,
+      note: `Delivered via Gmail SMTP to ${recipient}`,
+    };
+  }
+
+  const combinedError = [resend.error, gmail.error].filter(Boolean).join(' | ');
+  return {
+    success: false,
+    mxVerified: true,
+    error: `${combinedError}. Tip: Use the 1-click "Open in Gmail" button or add RESEND_API_KEY secret in Cloudflare.`,
+    note: `[NO MAIL KEY CONFIGURED] ${combinedError}`,
+  };
+}
+
 export async function sendApplicationOnBehalf(
   job: RemoteJob,
   pkg: ApplicationPackage,
@@ -110,36 +350,16 @@ export async function sendApplicationOnBehalf(
   const candidate = DEFAULT_CANDIDATE;
   const recipient = (overrideRecipient || pkg.recipientEmail || '').trim().toLowerCase();
   const isSelfTest = recipient === candidate.email.toLowerCase();
+  const cvData = await tryReadCvBase64(pkg.recommendedCVFile);
 
-  // 0. Locate CV PDF on disk (strict PDF enforcement)
-  let cvFilename = pkg.recommendedCVFile || 'Olumide_Adeyemi-Nana_FullStack_Systems_Architect_CV.pdf';
-  if (cvFilename.endsWith('.html')) {
-    cvFilename = cvFilename.replace(/\.html$/i, '.pdf');
-  }
-
-  let cvFilePath = path.join(process.cwd(), 'public', 'cv', cvFilename);
-  let cvBase64: string | undefined;
-
-  try {
-    if (!fs.existsSync(cvFilePath)) {
-      cvFilename = 'Olumide_Adeyemi-Nana_FullStack_Systems_Architect_CV.pdf';
-      cvFilePath = path.join(process.cwd(), 'public', 'cv', cvFilename);
-    }
-    if (fs.existsSync(cvFilePath)) {
-      cvBase64 = fs.readFileSync(cvFilePath).toString('base64');
-    }
-  } catch (err) {
-    console.error(`[MAILER] Could not read CV attachment at ${cvFilePath}:`, err);
-  }
-
-  // GATE 1: Permanent Do-Not-Contact Suppression List (NEVER bypassable for external emails)
+  // GATE 1: Permanent Do-Not-Contact Suppression (hardcoded + Cloudflare D1 table)
   if (!isSelfTest) {
-    const suppression = checkSuppression({
+    const codeSup = checkSuppression({
       company: job.company,
       recipientEmail: recipient,
       jobUrl: job.applyUrl || job.url,
     });
-    if (suppression.suppressed) {
+    if (codeSup.suppressed) {
       return {
         success: false,
         recipient,
@@ -148,20 +368,45 @@ export async function sendApplicationOnBehalf(
         deliveryMode: 'SUPPRESSED_DNC',
         mailtoUrl: '',
         subject: pkg.subject,
-        cvAttached: cvFilename,
+        cvAttached: cvData.filename,
         bccConfirmation: candidate.email,
         mode: 'SUPPRESSED',
         mxVerified: false,
-        error: suppression.reason,
+        error: codeSup.reason,
         instructionsApplied: pkg.instructions.detectedInstructions,
-        note: `[DO-NOT-CONTACT BLOCKED] ${suppression.reason}`,
+        note: `[DO-NOT-CONTACT BLOCKED] ${codeSup.reason}`,
+      };
+    }
+
+    const d1Sup = await d1IsSuppressed({
+      company: job.company,
+      normalizedCompany: normalizeCompany(job.company),
+      recipientEmail: recipient,
+      corporateDomain: extractDomain(recipient) || extractDomain(job.applyUrl || job.url),
+    });
+    if (d1Sup.suppressed) {
+      return {
+        success: false,
+        recipient,
+        targetCompanyEmail: recipient,
+        actualDeliveredTo: '',
+        deliveryMode: 'SUPPRESSED_DNC',
+        mailtoUrl: '',
+        subject: pkg.subject,
+        cvAttached: cvData.filename,
+        bccConfirmation: candidate.email,
+        mode: 'SUPPRESSED',
+        mxVerified: false,
+        error: d1Sup.reason,
+        instructionsApplied: pkg.instructions.detectedInstructions,
+        note: `[D1 DO-NOT-CONTACT BLOCKED] ${d1Sup.reason}`,
       };
     }
   }
 
-  // GATE 2: Refuse guessed/missing emails and verify live DNS MX records BEFORE sending
+  // GATE 2: Form-only & DNS MX verification
   if (!overrideRecipient && pkg.instructions?.applicationRoute === 'FORM_ONLY') {
-    const reason = 'Blocked: This job requires an external web form (no direct recruiter email). Routed to Form Reminder instead.';
+    const reason = 'Blocked: This job requires an external web form (no direct recruiter email).';
     return {
       success: false,
       recipient: '',
@@ -170,7 +415,7 @@ export async function sendApplicationOnBehalf(
       deliveryMode: 'BLOCKED_INVALID_EMAIL',
       mailtoUrl: '',
       subject: pkg.subject,
-      cvAttached: cvFilename,
+      cvAttached: cvData.filename,
       bccConfirmation: candidate.email,
       mode: 'FAILED',
       mxVerified: false,
@@ -182,7 +427,7 @@ export async function sendApplicationOnBehalf(
 
   const verification = await verifyRecipientEmail(recipient);
   if (!verification.valid) {
-    const reason = verification.reason || `Recipient "${recipient}" failed pre-flight MX verification.`;
+    const reason = verification.reason || `Recipient "${recipient}" failed DNS MX verification.`;
     return {
       success: false,
       recipient,
@@ -191,7 +436,7 @@ export async function sendApplicationOnBehalf(
       deliveryMode: 'BLOCKED_INVALID_EMAIL',
       mailtoUrl: pkg.mailtoUrl,
       subject: pkg.subject,
-      cvAttached: cvFilename,
+      cvAttached: cvData.filename,
       bccConfirmation: candidate.email,
       mode: 'FAILED',
       mxVerified: false,
@@ -201,7 +446,7 @@ export async function sendApplicationOnBehalf(
     };
   }
 
-  // GATE 3: Synced / In-memory dedup check (prevents intra-run and known-history duplicates)
+  // GATE 3: Synced / In-Memory Dedup Check
   if (!isSelfTest && isAlreadyApplied(job.id, job.company, job.title, recipient, job.applyUrl || job.url)) {
     const reason = `Duplicate blocked: already sent or locked application for ${job.company} (${recipient}).`;
     return {
@@ -212,7 +457,7 @@ export async function sendApplicationOnBehalf(
       deliveryMode: 'BLOCKED_DUPLICATE',
       mailtoUrl: pkg.mailtoUrl,
       subject: pkg.subject,
-      cvAttached: cvFilename,
+      cvAttached: cvData.filename,
       bccConfirmation: candidate.email,
       mode: 'DUPLICATE_BLOCKED',
       mxVerified: true,
@@ -223,69 +468,8 @@ export async function sendApplicationOnBehalf(
     };
   }
 
-  // GATE 4: Live Gmail `[Gmail]/Sent Mail` IMAP Verification (ZERO-CONFIG SERVERLESS DEDUP!)
-  let gmailSentVerified = false;
-  let gmailCheckError: string | undefined;
-
-  if (!isSelfTest && process.env.GMAIL_APP_PASSWORD) {
-    const sentCheck = await checkGmailSentHistory({
-      recipientEmail: recipient,
-      company: job.company,
-      jobUrl: job.applyUrl || job.url,
-    });
-
-    if (sentCheck.alreadySent) {
-      const reason = `DUPLICATE BLOCKED BY GMAIL SENT MAIL: Prior sent email already exists matching ${sentCheck.matchedQuery} (${sentCheck.matchedCount ?? 1} message(s) in Gmail Sent). Refused to send again.`;
-      // Cache this discovery locally so subsequent checks in this run skip immediately too
-      recordApplication({
-        id: `gmail-seen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        type: dispatchType,
-        jobId: job.id,
-        company: job.company,
-        jobTitle: job.title,
-        recipientEmail: recipient,
-        companyEmailPicked: recipient,
-        actualDeliveredTo: recipient,
-        deliveryMode: 'BLOCKED_DUPLICATE',
-        applyUrl: job.applyUrl,
-        canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
-        subject: pkg.subject,
-        status: 'SENT', // Marks as already sent in memory so we never re-check this company
-        sentAt: new Date().toISOString(),
-        cvAttached: cvFilename,
-        mxVerified: true,
-        complianceNotes: [reason],
-      });
-
-      return {
-        success: false,
-        recipient,
-        targetCompanyEmail: recipient,
-        actualDeliveredTo: '',
-        deliveryMode: 'BLOCKED_DUPLICATE',
-        mailtoUrl: pkg.mailtoUrl,
-        subject: pkg.subject,
-        cvAttached: cvFilename,
-        bccConfirmation: candidate.email,
-        mode: 'DUPLICATE_BLOCKED',
-        mxVerified: true,
-        gmailSentVerified: true,
-        mxRecords: verification.mxRecords,
-        error: reason,
-        instructionsApplied: pkg.instructions.detectedInstructions,
-        note: reason,
-      };
-    }
-
-    gmailSentVerified = sentCheck.checked;
-    gmailCheckError = sentCheck.error;
-  }
-
-  // GATE 5: Atomic Supabase Pre-Send Lock + STRICT FAIL-CLOSED GUARD!
+  // GATE 4: Atomic Pre-Send Lock in Cloudflare D1 (or Supabase) — STRICT FAIL-CLOSED IN CLOUD!
   const lockRecordId = `app-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-  let supabaseLocked = false;
-  let supabaseLockError: string | undefined;
-
   const baseLockRecord: ApplicationRecord = {
     id: lockRecordId,
     type: dispatchType,
@@ -302,56 +486,59 @@ export async function sendApplicationOnBehalf(
     subject: pkg.subject,
     status: 'LOCKED_SENDING',
     sentAt: new Date().toISOString(),
-    cvAttached: cvFilename,
+    cvAttached: cvData.filename,
     mxVerified: true,
     complianceNotes: pkg.instructions.detectedInstructions,
   };
 
+  let lockedInDb = false;
   if (!isSelfTest) {
-    if (isSupabaseConfigured()) {
-      const lockRes = await acquireAtomicSendLock(baseLockRecord);
-      if (lockRes.duplicateBlocked) {
-        return {
-          success: false,
-          recipient,
-          targetCompanyEmail: recipient,
-          actualDeliveredTo: '',
-          deliveryMode: 'BLOCKED_DUPLICATE',
-          mailtoUrl: pkg.mailtoUrl,
-          subject: pkg.subject,
-          cvAttached: cvFilename,
-          bccConfirmation: candidate.email,
-          mode: 'DUPLICATE_BLOCKED',
-          mxVerified: true,
-          gmailSentVerified,
-          supabaseLocked: false,
-          mxRecords: verification.mxRecords,
-          error: lockRes.error || 'Duplicate blocked by Supabase UNIQUE lock',
-          instructionsApplied: pkg.instructions.detectedInstructions,
-          note: `[SUPABASE UNIQUE LOCK] ${lockRes.error}`,
-        };
-      }
-      if (!lockRes.acquired) {
-        supabaseLockError = lockRes.error || 'Could not acquire Supabase pre-send lock';
-      } else {
-        supabaseLocked = true;
-      }
+    const lockRes = await acquireAtomicSendLock(baseLockRecord);
+    if (lockRes.suppressed) {
+      return {
+        success: false,
+        recipient,
+        targetCompanyEmail: recipient,
+        actualDeliveredTo: '',
+        deliveryMode: 'SUPPRESSED_DNC',
+        mailtoUrl: '',
+        subject: pkg.subject,
+        cvAttached: cvData.filename,
+        bccConfirmation: candidate.email,
+        mode: 'SUPPRESSED',
+        mxVerified: true,
+        mxRecords: verification.mxRecords,
+        error: lockRes.error || 'Suppressed employer blocked in database',
+        instructionsApplied: pkg.instructions.detectedInstructions,
+        note: `[D1 DO-NOT-CONTACT BLOCKED] ${lockRes.error}`,
+      };
     }
 
-    // FAIL-CLOSED POLICY:
-    // On Vercel serverless (or whenever sending via Gmail SMTP), we MUST have at least ONE
-    // live persistent deduplication proof (Supabase atomic lock OR Gmail Sent Mail IMAP verification).
-    // NEVER send external company emails backed only by ephemeral /tmp!
-    const isVercel = Boolean(process.env.VERCEL);
-    const hasDurableDedupProof = supabaseLocked || gmailSentVerified;
+    if (lockRes.duplicateBlocked) {
+      return {
+        success: false,
+        recipient,
+        targetCompanyEmail: recipient,
+        actualDeliveredTo: '',
+        deliveryMode: 'BLOCKED_DUPLICATE',
+        mailtoUrl: pkg.mailtoUrl,
+        subject: pkg.subject,
+        cvAttached: cvData.filename,
+        bccConfirmation: candidate.email,
+        mode: 'DUPLICATE_BLOCKED',
+        mxVerified: true,
+        mxRecords: verification.mxRecords,
+        error: lockRes.error || 'Duplicate blocked by atomic DB lock',
+        instructionsApplied: pkg.instructions.detectedInstructions,
+        note: `[DB UNIQUE LOCK BLOCKED] ${lockRes.error}`,
+      };
+    }
 
-    if (!hasDurableDedupProof && (isVercel || Boolean(process.env.GMAIL_APP_PASSWORD))) {
-      const details = [
-        supabaseLockError ? `Supabase: ${supabaseLockError}` : 'Supabase: not configured',
-        gmailCheckError ? `Gmail IMAP: ${gmailCheckError}` : 'Gmail IMAP: not verified',
-      ].join(' | ');
-      const reason = `FAIL-CLOSED ANTI-SPAM BLOCK: Refusing to send external email to ${job.company} (${recipient}) because persistent deduplication could not be verified (${details}). Enable Gmail IMAP or connect Supabase so zero duplicate emails can ever be sent.`;
+    lockedInDb = lockRes.acquired;
 
+    const isCloudRuntime = Boolean(getCloudflareEnv()) || Boolean(process.env.VERCEL);
+    if (!lockedInDb && isCloudRuntime) {
+      const reason = `FAIL-CLOSED ANTI-SPAM BLOCK: Refusing to send external email to ${job.company} (${recipient}) because persistent DB lock (${lockRes.backend}) could not be acquired: ${lockRes.error || 'No D1 or Supabase binding available'}.`;
       return {
         success: false,
         recipient,
@@ -360,12 +547,10 @@ export async function sendApplicationOnBehalf(
         deliveryMode: 'BLOCKED_NO_PERSISTENT_DEDUP',
         mailtoUrl: pkg.mailtoUrl,
         subject: pkg.subject,
-        cvAttached: cvFilename,
+        cvAttached: cvData.filename,
         bccConfirmation: candidate.email,
         mode: 'FAILED',
         mxVerified: true,
-        gmailSentVerified: false,
-        supabaseLocked: false,
         mxRecords: verification.mxRecords,
         error: reason,
         instructionsApplied: pkg.instructions.detectedInstructions,
@@ -374,10 +559,9 @@ export async function sendApplicationOnBehalf(
     }
   }
 
-  // Pre-flight Quota Gatekeeper
   const quotaCheck = canDispatch(dispatchType);
   if (!quotaCheck.allowed) {
-    if (supabaseLocked) {
+    if (lockedInDb) {
       await finalizeAtomicSendLock(lockRecordId, {
         ...baseLockRecord,
         status: 'FAILED',
@@ -388,18 +572,17 @@ export async function sendApplicationOnBehalf(
     return {
       success: false,
       lockRecordId,
+      lockedInDb,
       recipient,
       targetCompanyEmail: recipient,
       actualDeliveredTo: '',
       deliveryMode: 'DELIVERY_FAILED',
       mailtoUrl: pkg.mailtoUrl,
       subject: pkg.subject,
-      cvAttached: cvFilename,
+      cvAttached: cvData.filename,
       bccConfirmation: candidate.email,
       mode: 'QUOTA_DEFERRED',
       mxVerified: true,
-      gmailSentVerified,
-      supabaseLocked,
       mxRecords: verification.mxRecords,
       error: quotaCheck.reason,
       instructionsApplied: pkg.instructions.detectedInstructions,
@@ -407,201 +590,102 @@ export async function sendApplicationOnBehalf(
     };
   }
 
-  // Format HTML email body
-  const formattedHtml = `
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 14px; line-height: 1.6; color: #1e293b;">
-      <div style="max-width: 650px; margin: 0 auto; padding: 20px;">
-        <div style="white-space: pre-wrap; font-size: 14px; color: #1e293b; margin-bottom: 24px;">
-${escapeHtml(pkg.fullCoverLetter)}
-        </div>
+  const formattedHtml = `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 14px; line-height: 1.6; color: #111827; white-space: pre-wrap;">${escapeHtml(
+    pkg.fullCoverLetter
+  )}</div>`;
 
-        <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+  const attachments = cvData.base64 ? [{ filename: cvData.filename, content: cvData.base64 }] : [];
 
-        <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 18px; font-size: 12.5px; color: #475569;">
-          <strong>Candidate Links &amp; Shipped Systems:</strong><br />
-          • <strong>Portfolio:</strong> <a href="${candidate.portfolioUrl}" style="color: #0284c7;">${candidate.portfolioUrl}</a><br />
-          • <strong>GitHub:</strong> <a href="${candidate.githubUrl}" style="color: #0284c7;">${candidate.githubUrl}</a><br />
-          • <strong>Phone:</strong> ${candidate.phone}<br />
-          • <strong>Email:</strong> <a href="mailto:${candidate.email}" style="color: #0284c7;">${candidate.email}</a><br />
-          • <strong>Attached CV:</strong> ${pkg.recommendedCVName} (${cvFilename})
-        </div>
-      </div>
-    </body>
-    </html>
-  `;
+  // Priority 1: Resend HTTP API (Cloudflare Workers native)
+  const resend = await trySendViaResend({
+    to: recipient,
+    subject: pkg.subject,
+    html: formattedHtml,
+    text: pkg.fullCoverLetter,
+    attachments,
+  });
 
-  const providerErrors: string[] = [];
-
-  // GATE 6A: Direct Gmail SMTP
-  const gmail = createGmailTransporter();
-  if (gmail) {
-    try {
-      const attachments =
-        cvFilePath && fs.existsSync(cvFilePath)
-          ? [{ filename: cvFilename, path: cvFilePath }]
-          : cvBase64
-          ? [{ filename: cvFilename, content: Buffer.from(cvBase64, 'base64') }]
-          : [];
-
-      const info = await gmail.transporter.sendMail({
-        from: `"${candidate.name}" <${gmail.user}>`,
-        to: recipient,
-        bcc: candidate.email,
-        subject: pkg.subject,
-        html: formattedHtml,
-        text: pkg.fullCoverLetter,
-        attachments,
-      });
-
-      recordDispatchSuccess(dispatchType);
-      const sentRecord: ApplicationRecord = {
+  if (resend.ok) {
+    recordDispatchSuccess(dispatchType);
+    const deliveryMode = resend.isDirectCompany ? 'LIVE_COMPANY_INBOX' : 'SANDBOX_FORWARD_READY';
+    if (lockedInDb) {
+      await finalizeAtomicSendLock(lockRecordId, {
         ...baseLockRecord,
-        messageId: info.messageId,
+        messageId: resend.messageId,
+        actualDeliveredTo: resend.actualDeliveredTo || recipient,
+        deliveryMode,
+        status: 'SENT',
+        sentAt: new Date().toISOString(),
+      });
+    }
+    return {
+      success: true,
+      lockRecordId,
+      lockedInDb,
+      messageId: resend.messageId,
+      recipient,
+      targetCompanyEmail: recipient,
+      actualDeliveredTo: resend.actualDeliveredTo || recipient,
+      deliveryMode,
+      mailtoUrl: pkg.mailtoUrl,
+      subject: pkg.subject,
+      cvAttached: cvData.filename,
+      bccConfirmation: candidate.email,
+      mode: 'LIVE_DISPATCH',
+      mxVerified: true,
+      mxRecords: verification.mxRecords,
+      instructionsApplied: pkg.instructions.detectedInstructions,
+      note: resend.isDirectCompany
+        ? `[RESEND LIVE] Atomic DB lock + MX verified. Delivered directly to ${recipient}.`
+        : `[RESEND SANDBOX] Forward-ready copy sent to ${candidate.email}.`,
+    };
+  }
+
+  // Priority 2: Gmail SMTP (Node runtime)
+  const gmail = await trySendViaGmailSmtp({
+    to: recipient,
+    bcc: candidate.email,
+    subject: pkg.subject,
+    html: formattedHtml,
+    text: pkg.fullCoverLetter,
+    attachments,
+  });
+
+  if (gmail.ok) {
+    recordDispatchSuccess(dispatchType);
+    if (lockedInDb) {
+      await finalizeAtomicSendLock(lockRecordId, {
+        ...baseLockRecord,
+        messageId: gmail.messageId,
         actualDeliveredTo: recipient,
         deliveryMode: 'LIVE_COMPANY_INBOX',
         status: 'SENT',
         sentAt: new Date().toISOString(),
-      };
-      if (supabaseLocked) {
-        await finalizeAtomicSendLock(lockRecordId, sentRecord);
-      }
-
-      return {
-        success: true,
-        lockRecordId,
-        messageId: info.messageId,
-        recipient,
-        targetCompanyEmail: recipient,
-        actualDeliveredTo: recipient,
-        deliveryMode: 'LIVE_COMPANY_INBOX',
-        mailtoUrl: pkg.mailtoUrl,
-        subject: pkg.subject,
-        cvAttached: cvFilename,
-        bccConfirmation: candidate.email,
-        mode: 'LIVE_DISPATCH',
-        mxVerified: true,
-        gmailSentVerified,
-        supabaseLocked,
-        mxRecords: verification.mxRecords,
-        instructionsApplied: pkg.instructions.detectedInstructions,
-        note: `[GMAIL VERIFIED DISPATCH] MX ok (${verification.mxRecords[0]}) · Sent-Mail Guard ok. Delivered to ${recipient} with PDF CV attached.`,
-      };
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error('[GMAIL SMTP ERROR]:', msg);
-      providerErrors.push(`Gmail SMTP: ${msg}`);
-    }
-  } else {
-    providerErrors.push('Gmail SMTP: GMAIL_APP_PASSWORD is not configured');
-  }
-
-  // GATE 6B: Resend API fallback (only allowed if Supabase lock OR self-test passed above)
-  const resendApiKey = process.env.RESEND_API_KEY;
-  if (resendApiKey) {
-    try {
-      await paceResendDispatch(650);
-
-      const attachments = cvBase64 ? [{ filename: cvFilename, content: cvBase64 }] : [];
-      const senderEmail = process.env.EMAIL_FROM || 'Olumide Adeyemi-Nana <onboarding@resend.dev>';
-      const isSandboxTestingDomain = senderEmail.includes('resend.dev');
-
-      const targetSendEmail = !isSandboxTestingDomain ? recipient : candidate.email;
-      const isDirectCompany = targetSendEmail === recipient && !isSandboxTestingDomain;
-
-      const emailSubject = isDirectCompany
-        ? pkg.subject
-        : `[FORWARD-READY] To: ${recipient} — ${pkg.subject}`;
-
-      const emailHtmlContent = isDirectCompany
-        ? formattedHtml
-        : `
-          <div style="background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 8px; padding: 14px 18px; margin-bottom: 20px; font-family: sans-serif; font-size: 13px; color: #166534;">
-            <div style="font-weight: 800; font-size: 14px; margin-bottom: 6px;">MX-Verified Recruiter Email: ${recipient}</div>
-            • <strong>Company:</strong> ${escapeHtml(job.company)} (${escapeHtml(job.title)})<br/>
-            • <strong>MX Host Verified:</strong> ${verification.mxRecords[0]}<br/>
-            • <strong>Attached CV:</strong> ${cvFilename}<br/>
-            ${pkg.mailtoUrl ? `<a href="${pkg.mailtoUrl}" style="display: inline-block; background-color: #15803d; color: #ffffff; padding: 6px 12px; border-radius: 4px; text-decoration: none; font-weight: bold; margin-top: 8px;">Forward to ${recipient} &rarr;</a>` : ''}
-          </div>
-          ${formattedHtml}
-        `;
-
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: senderEmail,
-          to: targetSendEmail,
-          reply_to: candidate.email,
-          subject: emailSubject,
-          html: emailHtmlContent,
-          text: pkg.fullCoverLetter,
-          attachments,
-        }),
       });
-
-      if (res.ok) {
-        const data = (await res.json()) as { id?: string };
-        recordDispatchSuccess(dispatchType);
-        const sentRecord: ApplicationRecord = {
-          ...baseLockRecord,
-          messageId: data.id,
-          actualDeliveredTo: targetSendEmail,
-          deliveryMode: isDirectCompany ? 'LIVE_COMPANY_INBOX' : 'SANDBOX_FORWARD_READY',
-          subject: emailSubject,
-          status: 'SENT',
-          sentAt: new Date().toISOString(),
-        };
-        if (supabaseLocked) {
-          await finalizeAtomicSendLock(lockRecordId, sentRecord);
-        }
-
-        return {
-          success: true,
-          lockRecordId,
-          messageId: data.id,
-          recipient,
-          targetCompanyEmail: recipient,
-          actualDeliveredTo: targetSendEmail,
-          deliveryMode: isDirectCompany ? 'LIVE_COMPANY_INBOX' : 'SANDBOX_FORWARD_READY',
-          mailtoUrl: pkg.mailtoUrl,
-          subject: emailSubject,
-          cvAttached: cvFilename,
-          bccConfirmation: candidate.email,
-          mode: 'LIVE_DISPATCH',
-          mxVerified: true,
-          gmailSentVerified,
-          supabaseLocked,
-          mxRecords: verification.mxRecords,
-          instructionsApplied: pkg.instructions.detectedInstructions,
-          note: isDirectCompany
-            ? `[RESEND LIVE DISPATCH] MX verified (${verification.mxRecords[0]}). Delivered directly to ${recipient}.`
-            : `[RESEND SANDBOX] Delivered forward-ready copy to ${candidate.email}.`,
-        };
-      } else {
-        const errorData = (await res.json().catch(() => ({ message: 'Resend API error' }))) as { message?: string };
-        const errMsg = errorData?.message || `HTTP ${res.status}`;
-        if (res.status === 429 || errMsg.toLowerCase().includes('quota') || errMsg.toLowerCase().includes('limit')) {
-          markResendDailyLimitExceeded();
-        }
-        providerErrors.push(`Resend API (${res.status}): ${errMsg}`);
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      providerErrors.push(`Resend API: ${msg}`);
     }
-  } else {
-    providerErrors.push('Resend API: RESEND_API_KEY is not configured');
+    return {
+      success: true,
+      lockRecordId,
+      lockedInDb,
+      messageId: gmail.messageId,
+      recipient,
+      targetCompanyEmail: recipient,
+      actualDeliveredTo: recipient,
+      deliveryMode: 'LIVE_COMPANY_INBOX',
+      mailtoUrl: pkg.mailtoUrl,
+      subject: pkg.subject,
+      cvAttached: cvData.filename,
+      bccConfirmation: candidate.email,
+      mode: 'LIVE_DISPATCH',
+      mxVerified: true,
+      mxRecords: verification.mxRecords,
+      instructionsApplied: pkg.instructions.detectedInstructions,
+      note: `[GMAIL SMTP] Atomic DB lock + MX verified. Delivered to ${recipient} (BCC to ${candidate.email}).`,
+    };
   }
 
-  // Honest failure — release/mark Supabase lock as FAILED so retries stay possible
-  const combinedError = providerErrors.join(' | ');
-  if (supabaseLocked) {
+  const combinedError = [resend.error, gmail.error].filter(Boolean).join(' | ');
+  if (lockedInDb) {
     await finalizeAtomicSendLock(lockRecordId, {
       ...baseLockRecord,
       status: 'FAILED',
@@ -609,22 +693,20 @@ ${escapeHtml(pkg.fullCoverLetter)}
       errorMessage: combinedError,
     });
   }
-
   return {
     success: false,
     lockRecordId,
+    lockedInDb,
     recipient,
     targetCompanyEmail: recipient,
     actualDeliveredTo: '',
     deliveryMode: 'DELIVERY_FAILED',
     mailtoUrl: pkg.mailtoUrl,
     subject: pkg.subject,
-    cvAttached: cvFilename,
+    cvAttached: cvData.filename,
     bccConfirmation: candidate.email,
     mode: 'FAILED',
     mxVerified: true,
-    gmailSentVerified,
-    supabaseLocked,
     mxRecords: verification.mxRecords,
     error: combinedError,
     instructionsApplied: pkg.instructions.detectedInstructions,
@@ -632,11 +714,6 @@ ${escapeHtml(pkg.fullCoverLetter)}
   };
 }
 
-/**
- * Sends Olumide a clean, actionable Form Application Reminder email for high-match jobs
- * that require filling out an external ATS form (Greenhouse, Lever, Ashby, Workday, etc.)
- * instead of guessing fake email addresses.
- */
 export async function sendFormReminderDigest(
   items: FormReminderItem[],
   targetEmail?: string
@@ -651,124 +728,46 @@ export async function sendFormReminderDigest(
   }
 
   const candidate = DEFAULT_CANDIDATE;
-  const recipient = targetEmail || process.env.JOB_ALERT_EMAIL || candidate.email;
-  const subject = `📝 Action Required: ${items.length} High-Match Job Form${items.length === 1 ? '' : 's'} Ready to Apply`;
+  const recipient = targetEmail || getEnvVar('JOB_ALERT_EMAIL') || candidate.email;
+  const subject = `Action Required: ${items.length} Matched Job Form${items.length === 1 ? '' : 's'} Ready`;
 
-  const cardsHtml = items
-    .map(({ job, pkg }, idx) => {
-      const answersHtml =
-        pkg.instructions.requiredAnswers.length > 0
-          ? `<div style="margin-top:8px;padding:8px 10px;background:#f8fafc;border-left:3px solid #f59e0b;font-size:12px;">
-              <strong>Pre-Written Screening Answers:</strong><br/>
-              ${pkg.instructions.requiredAnswers
-                .map((a) => `• <em>${escapeHtml(a.question)}:</em> ${escapeHtml(a.answer)}`)
-                .join('<br/>')}
-            </div>`
-          : '';
+  const html = `<div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 640px; margin: 0 auto;">
+    <h2>${items.length} Matched Remote Roles Ready to Submit</h2>
+    ${items
+      .map(
+        ({ job, pkg }, i) => `
+      <div style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; margin-bottom: 12px;">
+        <strong>#${i + 1} · ${escapeHtml(job.title)} at ${escapeHtml(job.company)} (${job.matchScore}% match)</strong><br/>
+        <a href="${job.applyUrl}">Open Application Form &rarr;</a>
+        <pre style="white-space: pre-wrap; background: #f8fafc; padding: 10px; border-radius: 6px; font-size: 12px;">${escapeHtml(
+          pkg.hookPitch
+        )}</pre>
+      </div>`
+      )
+      .join('')}
+  </div>`;
 
-      return `
-        <div style="border:1px solid #e2e8f0;border-radius:10px;padding:16px;margin-bottom:14px;background:#ffffff;">
-          <div style="font-size:12px;font-weight:700;color:#0284c7;text-transform:uppercase;">
-            #${idx + 1} · ${job.matchScore}% Match · ${escapeHtml(job.source)} · Form Application Required
-          </div>
-          <h3 style="margin:6px 0 2px 0;font-size:16px;color:#0f172a;">${escapeHtml(job.title)}</h3>
-          <div style="font-size:13px;color:#475569;margin-bottom:10px;">
-            <strong>${escapeHtml(job.company)}</strong> · ${escapeHtml(job.location)}
-          </div>
-          <div style="font-size:12px;color:#334155;margin-bottom:8px;">
-            <strong>Recommended CV:</strong> ${escapeHtml(pkg.recommendedCVName)} (${escapeHtml(pkg.recommendedCVFile)})
-          </div>
-          <div style="margin:10px 0;">
-            <a href="${job.applyUrl}" target="_blank" style="display:inline-block;background:#0284c7;color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;padding:9px 16px;border-radius:6px;">
-              Open Application Form &rarr;
-            </a>
-          </div>
-          ${answersHtml}
-          <div style="margin-top:10px;padding:10px;background:#0f172a;color:#e2e8f0;border-radius:6px;font-size:11.5px;white-space:pre-wrap;font-family:monospace;">${escapeHtml(pkg.hookPitch)}</div>
-        </div>
-      `;
-    })
-    .join('');
-
-  const html = `
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="utf-8"></head>
-    <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f1f5f9;margin:0;padding:20px;">
-      <div style="max-width:680px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e2e8f0;">
-        <div style="background:#0f172a;color:#ffffff;padding:22px 24px;">
-          <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;color:#fbbf24;text-transform:uppercase;">
-            Smart Anti-Bounce Form Reminder
-          </div>
-          <h2 style="margin:6px 0 4px 0;font-size:20px;">${items.length} High-Match Role${items.length === 1 ? '' : 's'} Require Manual Form Submission</h2>
-          <p style="margin:0;font-size:13px;color:#cbd5e1;">
-            These listings do not publish a direct recruiter email. Instead of guessing fake addresses and bouncing, the engine prepared your tailored pitch and CV below so you can apply cleanly in 60 seconds.
-          </p>
-        </div>
-        <div style="padding:20px;">${cardsHtml}</div>
-      </div>
-    </body>
-    </html>
-  `;
-
-  const gmail = createGmailTransporter();
-  if (gmail) {
-    try {
-      const info = await gmail.transporter.sendMail({
-        from: `"Remote Job Hunter" <${gmail.user}>`,
-        to: recipient,
-        subject,
-        html,
-      });
-      return {
-        success: true,
-        provider: 'GmailSMTP',
-        messageId: info.messageId,
-        count: items.length,
-        note: `Form reminder email sent to ${recipient} for ${items.length} form-based job(s) via Gmail SMTP.`,
-      };
-    } catch (err: unknown) {
-      console.error('[FORM REMINDER GMAIL ERROR]:', err);
-    }
-  }
-
-  const resendApiKey = process.env.RESEND_API_KEY;
-  if (resendApiKey) {
-    try {
-      await paceResendDispatch(650);
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: process.env.EMAIL_FROM || 'Remote Job Hunter <onboarding@resend.dev>',
-          to: recipient,
-          subject,
-          html,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { id?: string };
-        return {
-          success: true,
-          provider: 'Resend',
-          messageId: data.id,
-          count: items.length,
-          note: `Form reminder email sent to ${recipient} for ${items.length} form-based job(s) via Resend.`,
-        };
-      }
-    } catch (err: unknown) {
-      console.error('[FORM REMINDER RESEND ERROR]:', err);
-    }
+  const resend = await trySendViaResend({
+    to: recipient,
+    subject,
+    html,
+    text: items.map(({ job }) => `${job.title} at ${job.company}: ${job.applyUrl}`).join('\n'),
+  });
+  if (resend.ok) {
+    return {
+      success: true,
+      provider: 'Resend',
+      messageId: resend.messageId,
+      count: items.length,
+      note: `Form reminder email sent to ${recipient} via Resend.`,
+    };
   }
 
   return {
     success: false,
     provider: 'UI_ONLY',
     count: items.length,
-    error: 'No email provider configured (set GMAIL_APP_PASSWORD or RESEND_API_KEY). Reminders are saved in the dashboard Form Reminders tab.',
-    note: `Saved ${items.length} Form Reminder(s) in the web dashboard.`,
+    error: resend.error,
+    note: `Logged ${items.length} form reminder(s) in D1 dashboard (add RESEND_API_KEY to also email digests).`,
   };
 }

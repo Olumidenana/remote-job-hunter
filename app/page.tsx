@@ -52,7 +52,7 @@ export default function Home() {
   const [selectedFilter, setSelectedFilter] = useState<'all' | 'night' | 'ransica' | 'hn' | 'direct_email' | 'german' | 'gulf' | 'translated' | 'godseye' | 'urgent' | 'top' | 'nextjs' | 'python'>('all');
   const [hideApplied, setHideApplied] = useState(false);
   const [activeApplyJob, setActiveApplyJob] = useState<RemoteJob | null>(null);
-  const [activeMode, setActiveMode] = useState<'jobs' | 'outreach'>('jobs');
+  const [activeMode, setActiveMode] = useState<'jobs' | 'outreach'>('outreach');
   const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
   const [isOutboxOpen, setIsOutboxOpen] = useState(false);
   const [isWarRoomOpen, setIsWarRoomOpen] = useState(false);
@@ -362,6 +362,21 @@ export default function Home() {
         {/* Dual-Engine Mode Switcher */}
         <div className="flex flex-wrap items-center gap-3 mb-6">
           <button
+            onClick={() => setActiveMode('outreach')}
+            className={`flex items-center gap-2 px-5 py-3 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer shadow-md ${
+              activeMode === 'outreach'
+                ? 'bg-gradient-to-r from-emerald-400 to-cyan-400 text-slate-950 shadow-emerald-500/20'
+                : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white'
+            }`}
+          >
+            <Globe2 className="w-4 h-4" />
+            <span>Track A: Workflow-Gap Business Scout (Fast Cash)</span>
+            <span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800 font-mono">
+              D1 LIVE
+            </span>
+          </button>
+
+          <button
             onClick={() => setActiveMode('jobs')}
             className={`flex items-center gap-2 px-5 py-3 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer shadow-md ${
               activeMode === 'jobs'
@@ -370,27 +385,12 @@ export default function Home() {
             }`}
           >
             <Briefcase className="w-4 h-4" />
-            <span>Autonomous Inbound Job Hunter ({jobs.length} Positions)</span>
+            <span>Track B: Cleaned Remote Dev Jobs ({jobs.length} Matched)</span>
             {jobAppCount > 0 && (
               <span className="px-2 py-0.5 rounded text-[10px] bg-cyan-950 text-cyan-200 border border-cyan-700 font-mono">
-                {jobAppCount} Applied
+                {jobAppCount} Logged
               </span>
             )}
-          </button>
-
-          <button
-            onClick={() => setActiveMode('outreach')}
-            className={`flex items-center gap-2 px-5 py-3 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer shadow-md ${
-              activeMode === 'outreach'
-                ? 'bg-gradient-to-r from-red-500 to-amber-500 text-slate-950 shadow-red-500/20'
-                : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white'
-            }`}
-          >
-            <Globe2 className="w-4 h-4" />
-            <span>Proactive Problem-Solver Outreach (5 Global Sectors)</span>
-            <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-950 text-red-300 border border-red-800 font-mono">
-              {outreachCount > 0 ? `${outreachCount} Pitches Sent` : 'ACTIVE'}
-            </span>
           </button>
         </div>
 

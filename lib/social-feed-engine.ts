@@ -74,6 +74,7 @@ export async function fetchHackerNewsHiringJobs(): Promise<RemoteJob[]> {
         .replace(/<p>/g, '\n\n')
         .replace(/<[^>]*>?/gm, ' ')
         .replace(/&#x27;/g, "'")
+        .replace(/&#x2F;/gi, '/')
         .replace(/&quot;/g, '"')
         .replace(/&amp;/g, '&')
         .trim();
@@ -84,9 +85,11 @@ export async function fetchHackerNewsHiringJobs(): Promise<RemoteJob[]> {
       const firstLine = lines[0];
       const lower = clean.toLowerCase();
 
-      // Must be remote and related to engineering / software
+      // Skip closed postings or non-remote / US-only roles
+      if (lower.includes('applications closed') || lower.includes('position filled')) continue;
       if (!lower.includes('remote')) continue;
-      if (!lower.includes('engineer') && !lower.includes('developer') && !lower.includes('full-stack') && !lower.includes('python')) continue;
+      if (lower.includes('us only') || lower.includes('usa only') || lower.includes('must be based in the us')) continue;
+      if (!lower.includes('engineer') && !lower.includes('developer') && !lower.includes('full-stack') && !lower.includes('python') && !lower.includes('typescript')) continue;
 
       const parts = firstLine.split('|').map((p: string) => p.trim());
       const company = parts[0] || 'Tech Startup (HN)';

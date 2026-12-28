@@ -159,7 +159,7 @@ export interface EngineLogEvent {
   id: string;
   timestamp: string;
   level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
-  category: 'DISPATCH' | 'DEDUP' | 'MX_VERIFY' | 'FORM_REMINDER' | 'STORAGE';
+  category: 'DISPATCH' | 'DEDUP' | 'MX_VERIFY' | 'FORM_REMINDER' | 'STORAGE' | 'AUDIT' | 'CRON';
   company?: string;
   jobTitle?: string;
   target?: string;
@@ -168,9 +168,54 @@ export interface EngineLogEvent {
 }
 
 export interface StorageHealth {
-  backend: 'SUPABASE' | 'LOCAL_FILE' | 'EPHEMERAL_TMP';
+  backend: 'CLOUDFLARE_D1' | 'SUPABASE' | 'LOCAL_FILE' | 'EPHEMERAL_TMP';
   isPersistent: boolean;
   warning?: string;
+}
+
+export interface WebsiteAuditFinding {
+  code:
+    | 'NO_HTTPS'
+    | 'SLOW_LOAD'
+    | 'NO_MOBILE_VIEWPORT'
+    | 'NO_ONLINE_CHECKOUT'
+    | 'NO_ONLINE_BOOKING'
+    | 'WHATSAPP_MANUAL_ONLY'
+    | 'BROKEN_LINKS'
+    | 'NO_LEAD_FORM'
+    | 'MISSING_META_SEO';
+  severity: 'HIGH' | 'MEDIUM';
+  label: string;
+  evidence: string;
+  recommendedOffer: string;
+}
+
+export interface WorkflowLead {
+  id: string;
+  businessName: string;
+  websiteUrl: string;
+  domain: string;
+  niche: string;
+  region: string;
+  contactEmail: string;
+  emailSource: 'WEBSITE_CONTACT_PAGE' | 'WEBSITE_HOMEPAGE' | 'MANUAL_VERIFIED';
+  mxVerified: boolean;
+  siteTitle?: string;
+  siteSummary?: string;
+  responseTimeMs?: number;
+  httpStatus?: number;
+  gaps: WebsiteAuditFinding[];
+  primaryGapSummary: string;
+  matchedRepoName: string;
+  matchedRepoDemoUrl: string;
+  pitchSubject: string;
+  pitchBody: string;
+  pitchSource: 'WORKERS_AI' | 'GROUNDED_TEMPLATE';
+  status: 'DRAFT' | 'SENT' | 'FAILED' | 'DISMISSED';
+  messageId?: string;
+  errorMessage?: string;
+  discoveredAt: string;
+  sentAt?: string;
 }
 
 export interface ScanResult {

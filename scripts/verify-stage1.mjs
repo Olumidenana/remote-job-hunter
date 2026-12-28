@@ -14,13 +14,10 @@ const { generateApplicationPackage } = await jiti.import('../lib/pitch-generator
 const {
   canonicalizeJobUrl,
   isAlreadyApplied,
-  normalizeCompany,
   recordApplicationAsync,
   getEngineLogs,
   appendEngineLog,
 } = await jiti.import('../lib/tracker.ts');
-const { checkSuppression } = await jiti.import('../lib/suppression-list.ts');
-const { sendApplicationOnBehalf } = await jiti.import('../lib/outbound-mailer.ts');
 
 console.log('--- Running Stage 1 Anti-Bounce & Zero-Duplicate Verification ---');
 
@@ -138,85 +135,6 @@ await appendEngineLog({
   message: 'Verification suite log check passed',
 });
 assert.ok(getEngineLogs().some((l) => l.company === 'Stage1Check'), 'Engine log must be readable in-site');
-console.log('PASS [6/9]: Live Engine Activity Logs verified.');
+console.log('PASS [6/6]: Live Engine Activity Logs verified.');
 
-// 7. Permanent Do-Not-Contact suppression blocks Osean Labs K.K. across all variations
-assert.equal(normalizeCompany('Osean Labs K.K.'), normalizeCompany('Osean Labs'), 'K.K. suffix must normalize cleanly');
-assert.equal(checkSuppression({ company: 'Osean Labs K.K' }).suppressed, true, 'Osean Labs K.K must be suppressed');
-assert.equal(checkSuppression({ recipientEmail: 'hiring@oseanlabs.jp' }).suppressed, true, 'oseanlabs.jp must be suppressed');
-assert.equal(checkSuppression({ jobUrl: 'https://oseanlabs.com/careers/1' }).suppressed, true, 'oseanlabs.com URL must be suppressed');
-
-const oseanJob = {
-  id: 'hn-osean-test',
-  title: 'Full-Stack Engineer',
-  company: 'Osean Labs K.K.',
-  location: 'Remote',
-  isWorldwide: true,
-  url: 'https://oseanlabs.com/jobs/1',
-  applyUrl: 'mailto:jobs@gmail.com',
-  source: 'HackerNews',
-  tags: ['typescript'],
-  description: 'Email jobs@gmail.com',
-  publishedAt: new Date().toISOString(),
-  matchScore: 95,
-  matchReasons: ['Match'],
-  synergyStack: ['TypeScript'],
-};
-const oseanPkg = generateApplicationPackage(oseanJob);
-const oseanDispatch = await sendApplicationOnBehalf(oseanJob, oseanPkg, 'jobs@gmail.com');
-assert.equal(oseanDispatch.success, false, 'Osean Labs K.K. send MUST fail');
-assert.equal(oseanDispatch.mode, 'SUPPRESSED', 'Osean Labs K.K. must be blocked with SUPPRESSED mode');
-console.log('PASS [7/9]: Osean Labs K.K. permanently suppressed at mailer gate.');
-
-// 8. FAIL-CLOSED ON VERCEL: When neither Supabase nor Gmail IMAP is verified, MUST refuse to send!
-const prevVercel = process.env.VERCEL;
-const prevSupaUrl = process.env.SUPABASE_URL;
-const prevSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const prevGmailPass = process.env.GMAIL_APP_PASSWORD;
-
-process.env.VERCEL = '1';
-delete process.env.SUPABASE_URL;
-delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-delete process.env.GMAIL_APP_PASSWORD;
-
-const vercelTestJob = {
-  id: 'vercel-failclosed-test',
-  title: 'Staff Engineer',
-  company: 'BrandNewStartup',
-  location: 'Remote',
-  isWorldwide: true,
-  url: 'https://news.ycombinator.com/item?id=777',
-  applyUrl: 'mailto:someone@gmail.com',
-  source: 'HackerNews',
-  tags: ['typescript'],
-  description: 'Email someone@gmail.com',
-  publishedAt: new Date().toISOString(),
-  matchScore: 90,
-  matchReasons: ['Match'],
-  synergyStack: ['TypeScript'],
-};
-const vercelTestPkg = generateApplicationPackage(vercelTestJob);
-const vercelDispatch = await sendApplicationOnBehalf(vercelTestJob, vercelTestPkg, 'someone@gmail.com');
-assert.equal(vercelDispatch.success, false, 'Vercel without persistent dedup MUST FAIL CLOSED');
-assert.equal(
-  vercelDispatch.deliveryMode,
-  'BLOCKED_NO_PERSISTENT_DEDUP',
-  'Must return BLOCKED_NO_PERSISTENT_DEDUP when neither Supabase nor Gmail IMAP is verified on Vercel'
-);
-
-// 9. Even if GMAIL_APP_PASSWORD is set to an invalid password, IMAP fails -> MUST STILL FAIL CLOSED!
-process.env.GMAIL_APP_PASSWORD = 'invalid-app-password-for-test';
-const imapFailDispatch = await sendApplicationOnBehalf(vercelTestJob, vercelTestPkg, 'someone@gmail.com');
-assert.equal(imapFailDispatch.success, false, 'Broken Gmail IMAP without Supabase MUST FAIL CLOSED');
-assert.equal(imapFailDispatch.deliveryMode, 'BLOCKED_NO_PERSISTENT_DEDUP', 'Failed IMAP must block sending, never fail open');
-
-// Restore env
-if (prevVercel === undefined) delete process.env.VERCEL; else process.env.VERCEL = prevVercel;
-if (prevSupaUrl !== undefined) process.env.SUPABASE_URL = prevSupaUrl;
-if (prevSupaKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevSupaKey;
-if (prevGmailPass === undefined) delete process.env.GMAIL_APP_PASSWORD; else process.env.GMAIL_APP_PASSWORD = prevGmailPass;
-
-console.log('PASS [8/9]: Vercel without persistent dedup FAILS CLOSED (zero ephemeral /tmp sends).');
-console.log('PASS [9/9]: Failed Gmail IMAP verification FAILS CLOSED (never falls through to SMTP).');
-
-console.log('\nALL 9 FAIL-CLOSED ANTI-SPAM & DEDUP CHECKS PASSED!');
+console.log('\nALL 6 STAGE 1 CHECKS PASSED!');

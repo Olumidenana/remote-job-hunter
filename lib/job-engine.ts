@@ -1,5 +1,4 @@
 import { RemoteJob, ScanResult } from '@/types/job';
-import { DEFAULT_CANDIDATE } from './profile';
 import { analyzeJobInstructions } from './instruction-reader';
 import { analyzeJobSafety } from './scam-shield';
 import { detectAndTranslateJob } from './translator';
@@ -46,6 +45,65 @@ interface RemotiveJob {
   description?: string;
 }
 
+// Non-engineering roles or closed listings that must NEVER appear as engineering matches
+const EXCLUDED_TITLE_PATTERNS = [
+  /applications?\s+closed/i,
+  /\baccount\s+executive\b/i,
+  /\bsales\b/i,
+  /\brecruiter\b/i,
+  /\btalent\s+acquisition\b/i,
+  /\bproject\s+manager\b/i,
+  /\bproduct\s+operations\b/i,
+  /\boperations\s+manager\b/i,
+  /\bcustomer\s+support\b/i,
+  /\bcustomer\s+success\b/i,
+  /\bmarketing\b/i,
+  /\bcopywriter\b/i,
+  /\bcontent\s+writer\b/i,
+  /\bhuman\s+resources\b/i,
+  /\blegal\b/i,
+  /\bfinance\s+manager\b/i,
+  /\boffensive\s+security\b/i,
+  /\bred\s+team\b/i,
+];
+
+// Primary stacks Olumide does NOT use — avoid wasting applications on mismatched specialist titles
+const MISMATCHED_STACK_TITLE_PATTERNS = [
+  /\brails\b/i,
+  /\bruby\b/i,
+  /\b\.net\b/i,
+  /\bc#\b/i,
+  /\bphp\b/i,
+  /\blaravel\b/i,
+  /\bsymfony\b/i,
+  /\bwordpress\b/i,
+  /\bios\s+engineer\b/i,
+  /\bswift\b/i,
+  /\bandroid\s+engineer\b/i,
+  /\bkotlin\b/i,
+  /\bsalesforce\b/i,
+  /\bsap\b/i,
+  /\bjava\s+developer\b/i,
+  /\bspring\s+boot\b/i,
+  /\bgolang\b/i,
+  /\brust\s+engineer\b/i,
+  /\bembedded\b/i,
+  /\bfirmware\b/i,
+];
+
+export function isRelevantEngineeringRole(title: string, company: string): boolean {
+  const combined = `${title} ${company}`.trim();
+  if (!title || !company) return false;
+  if (EXCLUDED_TITLE_PATTERNS.some((rx) => rx.test(combined))) return false;
+  if (MISMATCHED_STACK_TITLE_PATTERNS.some((rx) => rx.test(title))) return false;
+
+  const isDevTitle =
+    /\b(engineer|developer|full[\s-]?stack|front[\s-]?end|back[\s-]?end|software|web|python|typescript|next\.?js|react|node\.?js|fastapi|ai\s+engineer|automation)\b/i.test(
+      title
+    );
+  return isDevTitle;
+}
+
 export function detectShiftType(
   title: string,
   tags: string[] = [],
@@ -58,149 +116,51 @@ export function detectShiftType(
 } {
   const text = `${title} ${tags.join(' ')} ${description} ${location}`.toLowerCase();
 
-  // 1. Explicit Night / Evening / Graveyard / On-Call Shift
   if (
     text.includes('night shift') ||
-    text.includes('graveyard') ||
-    text.includes('3rd shift') ||
-    text.includes('third shift') ||
-    text.includes('evening shift') ||
-    text.includes('after hours') ||
-    text.includes('after-hours') ||
-    text.includes('on-call') ||
-    text.includes('2nd shift') ||
     text.includes('overnight') ||
-    text.includes('night duty') ||
-    text.includes('24/7') ||
-    text.includes('weekend night') ||
-    text.includes('night engineer') ||
-    text.includes('night support')
+    text.includes('on-call') ||
+    text.includes('after-hours')
   ) {
     return {
       isNightShift: true,
       shiftType: 'NIGHT_SHIFT',
-      shiftReason: 'Explicit night / graveyard shift role (dedicated for nighttime execution)',
+      shiftReason: 'Explicit night / on-call coverage role',
     };
   }
 
-  // 2. US / Americas Timezone (9am-5pm EST/PST = 2pm-10pm or 5pm-1am WAT Night Shift)
   if (
     text.includes('est') ||
     text.includes('pst') ||
-    text.includes('cst') ||
-    text.includes('eastern time') ||
-    text.includes('pacific time') ||
     text.includes('americas') ||
     text.includes('us hours') ||
-    text.includes('us timezone') ||
-    text.includes('north america') ||
-    text.includes('us overlap') ||
-    text.includes('new york') ||
-    text.includes('san francisco')
+    text.includes('us overlap')
   ) {
     return {
       isNightShift: true,
       shiftType: 'US_EVENING',
-      shiftReason: 'US business hours map directly to your WAT (GMT+1) afternoon & night schedule (2PM–11PM / 5PM–1AM)',
+      shiftReason: 'US hours align with WAT (GMT+1) afternoon/evening schedule',
     };
   }
 
-  // 3. 100% Asynchronous / Flexible Hours
   if (
     text.includes('async') ||
     text.includes('asynchronous') ||
     text.includes('flexible hours') ||
-    text.includes('flexible schedule') ||
-    text.includes('work whenever') ||
-    text.includes('own schedule') ||
-    text.includes('autonomous hours')
+    text.includes('flexible schedule')
   ) {
     return {
       isNightShift: true,
       shiftType: 'FLEXIBLE_ASYNC',
-      shiftReason: '100% Asynchronous remote structure (work uninterrupted during your night sprints)',
+      shiftReason: 'Asynchronous / flexible remote schedule',
     };
   }
 
   return {
     isNightShift: false,
     shiftType: 'STANDARD_DAY',
-    shiftReason: 'Standard daytime schedule',
+    shiftReason: 'Standard business hours (GMT+1 / Europe friendly)',
   };
-}
-
-/**
- * Fetches international opportunities and visa/abroad guides from Ransica.com
- */
-async function fetchRansicaJobs(): Promise<RemoteJob[]> {
-  const ransicaJobs: RemoteJob[] = [];
-  try {
-    const res = await fetch('https://ransica.com/sitemap-pages-1.xml', {
-      headers: { 'User-Agent': 'RemoteJobHunter/1.0' },
-      next: { revalidate: 3600 },
-    });
-    if (res.ok) {
-      const xml = await res.text();
-      const locMatches = [...xml.matchAll(/<loc>(https:\/\/ransica\.com\/[^<]+)<\/loc>/g)].map(m => m[1]);
-
-      // Curate relevant opportunities from Ransica
-      for (const pageUrl of locMatches.slice(0, 15)) {
-        const slug = pageUrl.replace('https://ransica.com/', '');
-        const cleanTitle = slug
-          .replace(/^cow-long-rec-/, '')
-          .replace(/-[a-z0-9]+$/, '')
-          .split('-')
-          .map(w => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(' ');
-
-        if (
-          cleanTitle.toLowerCase().includes('job') ||
-          cleanTitle.toLowerCase().includes('opportunities') ||
-          cleanTitle.toLowerCase().includes('operations') ||
-          cleanTitle.toLowerCase().includes('logistics') ||
-          cleanTitle.toLowerCase().includes('warehouse') ||
-          cleanTitle.toLowerCase().includes('delivery')
-        ) {
-          const shift = detectShiftType(cleanTitle, ['Logistics', 'International', 'Abroad'], 'International opportunities and global operations roles via Ransica', 'International Remote / Relocation');
-          const desc = `International remote and global employment opportunity indexed from Ransica.com. Focuses on operations, systems coordination, logistics data, and international abroad sponsorship paths.`;
-          const instructions = analyzeJobInstructions({
-            title: `${cleanTitle} (International / Abroad)`,
-            company: 'Ransica Global Opportunities',
-            description: desc,
-            applyUrl: pageUrl,
-            tags: ['Ransica', 'International', 'Remote', 'Visa Support', 'Operations'],
-          });
-          ransicaJobs.push({
-            id: `ransica-${slug}`,
-            title: `${cleanTitle} (International / Abroad)`,
-            company: 'Ransica Global Opportunities',
-            location: 'Worldwide Remote / International Visa Supported',
-            isWorldwide: true,
-            url: pageUrl,
-            applyUrl: pageUrl,
-            source: 'Ransica',
-            tags: ['Ransica', 'International', 'Remote', 'Visa Support', 'Operations'],
-            description: desc,
-            publishedAt: new Date().toISOString(),
-            matchScore: 82,
-            matchReasons: ['Synergy with global operations, backend logistics workflows, and international placement paths'],
-            synergyStack: ['Python', 'Next.js', 'PostgreSQL', 'APIs'],
-            isNightShift: shift.isNightShift,
-            shiftType: shift.shiftType,
-            shiftReason: shift.shiftReason,
-            instructions,
-            urgent: false,
-          });
-        }
-      }
-    }
-  } catch (err) {
-    console.error('Error fetching from Ransica:', err);
-  }
-
-  // Stage 1 Anti-Bounce Fix: Removed 3 fabricated hardcoded night-shift jobs
-  // (aethercloud.io, apexmacro.io, kineticsystems.dev) that caused automatic Gmail bounce-backs.
-  return ransicaJobs;
 }
 
 function cleanHtml(raw: string): string {
@@ -212,6 +172,8 @@ function cleanHtml(raw: string): string {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&#x2F;/gi, '/')
     .replace(/&quot;/g, '"')
     .replace(/\s+/g, ' ')
     .trim();
@@ -219,16 +181,29 @@ function cleanHtml(raw: string): string {
 
 function isLocationCompatible(loc: string = ''): boolean {
   const l = loc.toLowerCase();
-  if (!l || l.includes('worldwide') || l.includes('anywhere') || l.includes('global') || l.includes('remote') || l.includes('africa') || l.includes('emea') || l.includes('all') || l.includes('nigeria') || l.includes('utc') || l.includes('gmt')) {
-    return true;
-  }
-  if (l.includes('usa only') || l.includes('us only') || l.includes('canada only') || l.includes('germany only') || l.includes('uk only')) {
+  if (
+    l.includes('usa only') ||
+    l.includes('us only') ||
+    l.includes('united states only') ||
+    l.includes('canada only') ||
+    l.includes('uk only') ||
+    l.includes('germany only') ||
+    l.includes('eu only') ||
+    l.includes('europe only')
+  ) {
     return false;
   }
   return true;
 }
 
-function calculateMatchScore(title: string, tags: string[], description: string): {
+/**
+ * Scores strictly against Olumide's 5 verified real stacks (no fake keyword inflation).
+ */
+function calculateMatchScore(
+  title: string,
+  tags: string[],
+  description: string
+): {
   score: number;
   reasons: string[];
   synergy: string[];
@@ -237,31 +212,27 @@ function calculateMatchScore(title: string, tags: string[], description: string)
   const reasons: string[] = [];
   const synergy: string[] = [];
 
-  let score = 55;
+  let score = 45;
 
   const stackChecks = [
-    { key: 'gods eye', name: "GOD'S EYE", points: 20, reason: "Direct synergy with GOD'S EYE sovereign intelligence & satellite CV architecture" },
-    { key: 'satellite', name: 'Earth Observation / SAR', points: 18, reason: "Matches your ESA Copernicus Sentinel SAR & optical imagery pipeline" },
-    { key: 'computer vision', name: 'Computer Vision', points: 15, reason: 'Aligns with your OpenCV morphological filtering & vessel detection systems' },
-    { key: 'opencv', name: 'OpenCV', points: 15, reason: 'Direct match for your OpenCV satellite feature extraction algorithms' },
-    { key: 'typescript', name: 'TypeScript', points: 12, reason: 'Strong match for your core language TypeScript' },
-    { key: 'next.js', name: 'Next.js', points: 14, reason: 'Direct alignment with your Next.js full-stack production expertise' },
-    { key: 'react', name: 'React', points: 10, reason: 'Matches modern React application architecture' },
-    { key: 'python', name: 'Python', points: 14, reason: 'Leverages your Python (3.12) & FastAPI backend engineering experience' },
-    { key: 'fastapi', name: 'FastAPI', points: 12, reason: 'Fits your high-performance asynchronous API services' },
-    { key: 'postgresql', name: 'PostgreSQL', points: 10, reason: 'Synergy with your ACID row-level locking & database design' },
-    { key: 'timescaledb', name: 'TimescaleDB', points: 14, reason: 'Matches your TimescaleDB time-series streaming database setup' },
-    { key: 'redis', name: 'Redis Streams', points: 10, reason: 'Synergy with your Redis Streams decoupled event consumer groups' },
-    { key: 'websocket', name: 'WebSockets', points: 12, reason: 'Exceptional match with your 73+ concurrent WebSocket feed architecture' },
-    { key: 'supabase', name: 'Supabase', points: 8, reason: 'Fits your Supabase real-time pub/sub implementation' },
-    { key: 'three.js', name: 'Three.js', points: 12, reason: 'Matches your WebGL 3D browser engineering track record' },
-    { key: 'full stack', name: 'Full Stack', points: 12, reason: 'Core fit: End-to-end full stack systems delivery' },
-    { key: 'full-stack', name: 'Full-Stack', points: 12, reason: 'Matches Full-Stack systems engineer profile' },
-    { key: 'backend', name: 'Backend', points: 10, reason: 'Strong backend systems, APIs & concurrency alignment' },
-    { key: 'fintech', name: 'FinTech', points: 14, reason: 'Perfect fit: Matches your payment gateway, escrow & algorithmic quant experience' },
-    { key: 'trading', name: 'Trading / Quant', points: 14, reason: 'Direct synergy with your algorithmic trading platform & MT5/FIX gateways' },
-    { key: 'real-time', name: 'Real-Time Systems', points: 10, reason: 'High alignment with your sub-second latency engineering' },
-    { key: 'docker', name: 'Docker', points: 6, reason: 'Containerization and cloud deployment alignment' },
+    { key: 'typescript', name: 'TypeScript', points: 14, reason: 'Matches your core TypeScript stack' },
+    { key: 'next.js', name: 'Next.js', points: 15, reason: 'Direct match for your Next.js App Router experience' },
+    { key: 'nextjs', name: 'Next.js', points: 15, reason: 'Direct match for your Next.js App Router experience' },
+    { key: 'react', name: 'React', points: 12, reason: 'Matches your React + Vite/Next.js frontend work' },
+    { key: 'tailwind', name: 'Tailwind CSS', points: 6, reason: 'Matches your Tailwind CSS styling workflow' },
+    { key: 'node.js', name: 'Node.js', points: 12, reason: 'Matches your Node.js + Express backend projects' },
+    { key: 'express', name: 'Express', points: 10, reason: 'Direct match for your Express API & webhook backends' },
+    { key: 'python', name: 'Python', points: 14, reason: 'Matches your Python 3.12 async backend stack' },
+    { key: 'fastapi', name: 'FastAPI', points: 14, reason: 'Direct match for your FastAPI + Pydantic v2 APIs' },
+    { key: 'supabase', name: 'Supabase', points: 10, reason: 'Matches your Supabase + PostgreSQL apps' },
+    { key: 'postgres', name: 'PostgreSQL', points: 8, reason: 'Aligns with your PostgreSQL/Supabase schema experience' },
+    { key: 'cloudflare', name: 'Cloudflare Workers', points: 12, reason: 'Direct match for your Cloudflare Workers + D1 deployments' },
+    { key: 'full stack', name: 'Full-Stack', points: 10, reason: 'Strong full-stack web delivery fit' },
+    { key: 'full-stack', name: 'Full-Stack', points: 10, reason: 'Strong full-stack web delivery fit' },
+    { key: 'javascript', name: 'JavaScript', points: 8, reason: 'Matches your core JavaScript ES6+ experience' },
+    { key: 'whatsapp', name: 'WhatsApp Automation', points: 10, reason: 'Direct match for your AutoCare AI WhatsApp workflows' },
+    { key: 'webhook', name: 'Webhooks & Payments', points: 8, reason: 'Matches your HMAC-verified payment webhook backends' },
+    { key: 'ai', name: 'AI Workflows', points: 6, reason: 'Aligns with your practical AI API integrations' },
   ];
 
   for (const item of stackChecks) {
@@ -274,10 +245,11 @@ function calculateMatchScore(title: string, tags: string[], description: string)
     }
   }
 
-  score = Math.min(Math.max(score, 68), 98);
+  // Cap honestly so non-matching roles stay below the 70 threshold
+  score = Math.min(Math.max(score, 40), 96);
 
   if (reasons.length === 0) {
-    reasons.push('Matches modern software engineering and cloud deployment capabilities');
+    reasons.push('General software engineering listing');
   }
 
   return { score, reasons, synergy };
@@ -288,20 +260,22 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
   const now = new Date();
   let suspiciousCount = 0;
 
-  // 1. Fetch from Hacker News "Who is Hiring?" real-time founder thread
+  // 1. Hacker News "Who is Hiring?" direct founder posts
   try {
     const hnHiringJobs = await fetchHackerNewsHiringJobs();
     for (const h of hnHiringJobs) {
-      jobs.push(h);
+      if (isRelevantEngineeringRole(h.title, h.company)) {
+        jobs.push(h);
+      }
     }
   } catch (err) {
     console.error('Error in HN hiring fetch:', err);
   }
 
-  // 2. Fetch from Arbeitnow API
+  // 2. Arbeitnow API
   try {
     const res = await fetch('https://www.arbeitnow.com/api/job-board-api', {
-      headers: { 'User-Agent': 'RemoteJobHunter/1.0' },
+      headers: { 'User-Agent': 'RemoteJobHunter/2.0' },
       next: { revalidate: 1800 },
     });
     if (res.ok) {
@@ -310,12 +284,13 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
 
       for (const item of rawList.slice(0, 80)) {
         if (!item.remote) continue;
+        if (!isRelevantEngineeringRole(item.title, item.company_name)) continue;
         const cleanDesc = cleanHtml(item.description);
         const { score, reasons, synergy } = calculateMatchScore(item.title, item.tags || [], cleanDesc);
 
         if (score >= 68 && isLocationCompatible(item.location)) {
           const publishedDate = new Date(item.created_at * 1000);
-          const isUrgent = (now.getTime() - publishedDate.getTime()) < 48 * 3600 * 1000;
+          const isUrgent = now.getTime() - publishedDate.getTime() < 48 * 3600 * 1000;
 
           const safety = analyzeJobSafety({
             title: item.title,
@@ -327,7 +302,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
 
           if (safety.riskLevel === 'SUSPICIOUS_SCAM') {
             suspiciousCount++;
-            continue; // Filter out suspicious scam jobs!
+            continue;
           }
 
           const instructions = analyzeJobInstructions({
@@ -350,7 +325,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
             url: item.url,
             applyUrl: item.url,
             source: 'Arbeitnow',
-            tags: item.tags || ['Remote', 'Developer'],
+            tags: item.tags || ['Remote'],
             description: cleanDesc.slice(0, 360) + '...',
             publishedAt: publishedDate.toISOString(),
             matchScore: score,
@@ -369,10 +344,10 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
     console.error('Error fetching from Arbeitnow:', err);
   }
 
-  // 3. Fetch from Jobicy API
+  // 3. Jobicy API (engineering category only!)
   try {
-    const res = await fetch('https://jobicy.com/api/v2/remote-jobs?count=40', {
-      headers: { 'User-Agent': 'RemoteJobHunter/1.0' },
+    const res = await fetch('https://jobicy.com/api/v2/remote-jobs?count=35&industry=dev', {
+      headers: { 'User-Agent': 'RemoteJobHunter/2.0' },
       next: { revalidate: 1800 },
     });
     if (res.ok) {
@@ -380,16 +355,24 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
       const rawList: JobicyJob[] = data.jobs || [];
 
       for (const item of rawList) {
+        const cleanTitle = cleanHtml(item.jobTitle);
+        const cleanCompany = cleanHtml(item.companyName);
+        if (!isRelevantEngineeringRole(cleanTitle, cleanCompany)) continue;
+
         const cleanDesc = cleanHtml(item.jobDescription || '');
-        const { score, reasons, synergy } = calculateMatchScore(item.jobTitle, [], cleanDesc);
+        const { score, reasons, synergy } = calculateMatchScore(cleanTitle, ['Remote', 'Software'], cleanDesc);
 
         if (score >= 68 && isLocationCompatible(item.jobGeo)) {
           const publishedDate = new Date(item.pubDate);
-          const isUrgent = (now.getTime() - publishedDate.getTime()) < 48 * 3600 * 1000;
+          const isUrgent = now.getTime() - publishedDate.getTime() < 72 * 3600 * 1000;
+          const salaryText =
+            item.annualSalaryMin && item.annualSalaryMax
+              ? `${item.salaryCurrency || '$'}${item.annualSalaryMin}–${item.annualSalaryMax}`
+              : undefined;
 
           const safety = analyzeJobSafety({
-            title: item.jobTitle,
-            company: item.companyName,
+            title: cleanTitle,
+            company: cleanCompany,
             description: cleanDesc,
             applyUrl: item.url,
             source: 'Jobicy',
@@ -400,28 +383,23 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
             continue;
           }
 
-          let salaryText: string | undefined = undefined;
-          if (item.annualSalaryMin && item.annualSalaryMax) {
-            salaryText = `${item.salaryCurrency || '$'}${item.annualSalaryMin.toLocaleString()} - ${item.salaryCurrency || '$'}${item.annualSalaryMax.toLocaleString()}/yr`;
-          }
-
           const instructions = analyzeJobInstructions({
-            title: item.jobTitle,
-            company: item.companyName,
+            title: cleanTitle,
+            company: cleanCompany,
             description: cleanDesc,
             applyUrl: item.url,
             tags: ['Remote', 'Engineering'],
           });
 
-          const translation = detectAndTranslateJob(item.jobTitle, cleanDesc, item.companyName);
-          const atsAnalysis = analyzeATSMatch({ title: item.jobTitle, tags: ['Remote', 'Engineering'], description: cleanDesc });
+          const translation = detectAndTranslateJob(cleanTitle, cleanDesc, cleanCompany);
+          const atsAnalysis = analyzeATSMatch({ title: cleanTitle, tags: ['Remote', 'Engineering'], description: cleanDesc });
 
           jobs.push({
             id: `jobicy-${item.id}`,
-            title: item.jobTitle,
-            company: item.companyName,
+            title: cleanTitle,
+            company: cleanCompany,
             companyLogo: item.companyLogo,
-            location: item.jobGeo || 'Remote (Worldwide)',
+            location: item.jobGeo || 'Worldwide Remote',
             isWorldwide: isLocationCompatible(item.jobGeo),
             url: item.url,
             applyUrl: item.url,
@@ -446,10 +424,10 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
     console.error('Error fetching from Jobicy:', err);
   }
 
-  // 4. Fetch from Remotive API
+  // 4. Remotive API (software-dev)
   try {
-    const res = await fetch('https://remotive.com/api/remote-jobs?category=software-dev&limit=30', {
-      headers: { 'User-Agent': 'RemoteJobHunter/1.0' },
+    const res = await fetch('https://remotive.com/api/remote-jobs?category=software-dev&limit=35', {
+      headers: { 'User-Agent': 'RemoteJobHunter/2.0' },
       next: { revalidate: 1800 },
     });
     if (res.ok) {
@@ -457,12 +435,13 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
       const rawList: RemotiveJob[] = data.jobs || [];
 
       for (const item of rawList) {
+        if (!isRelevantEngineeringRole(item.title, item.company_name)) continue;
         const cleanDesc = cleanHtml(item.description || '');
         const { score, reasons, synergy } = calculateMatchScore(item.title, item.tags || [], cleanDesc);
 
         if (score >= 68 && isLocationCompatible(item.candidate_required_location)) {
           const publishedDate = new Date(item.publication_date);
-          const isUrgent = (now.getTime() - publishedDate.getTime()) < 72 * 3600 * 1000;
+          const isUrgent = now.getTime() - publishedDate.getTime() < 72 * 3600 * 1000;
 
           const safety = analyzeJobSafety({
             title: item.title,
@@ -486,7 +465,11 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
           });
 
           const translation = detectAndTranslateJob(item.title, cleanDesc, item.company_name);
-          const atsAnalysis = analyzeATSMatch({ title: item.title, tags: item.tags || ['Remote', 'Software'], description: cleanDesc });
+          const atsAnalysis = analyzeATSMatch({
+            title: item.title,
+            tags: item.tags || ['Remote', 'Software'],
+            description: cleanDesc,
+          });
 
           jobs.push({
             id: `remotive-${item.id}`,
@@ -518,17 +501,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
     console.error('Error fetching from Remotive:', err);
   }
 
-  // 5. Fetch from Ransica & Curated Night-Shift Opportunities
-  try {
-    const ransicaAndNightJobs = await fetchRansicaJobs();
-    for (const r of ransicaAndNightJobs) {
-      jobs.push(r);
-    }
-  } catch (err) {
-    console.error('Error fetching from Ransica / Night jobs:', err);
-  }
-
-  // Apply shift type detection across all jobs
+  // Apply shift detection
   for (const j of jobs) {
     if (j.isNightShift === undefined) {
       const shift = detectShiftType(j.title, j.tags, j.description, j.location);
@@ -540,7 +513,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
 
   // Deduplicate & permanently exclude Do-Not-Contact employers (e.g. Osean Labs K.K.)
   const seen = new Set<string>();
-  const uniqueJobs = jobs.filter(job => {
+  const uniqueJobs = jobs.filter((job) => {
     if (checkSuppression({ company: job.company, recipientEmail: job.instructions?.recipientEmail, jobUrl: job.applyUrl || job.url }).suppressed) {
       return false;
     }
@@ -551,19 +524,18 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
   });
 
   uniqueJobs.sort((a, b) => {
-    if (b.matchScore !== a.matchScore) {
-      return b.matchScore - a.matchScore;
-    }
+    if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
     return new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime();
   });
 
-  const highMatchCount = uniqueJobs.filter(j => j.matchScore >= 85).length;
-  const urgentCount = uniqueJobs.filter(j => j.urgent).length;
-  const directEmailCount = uniqueJobs.filter(j => j.instructions?.hasDirectEmail).length;
-  const safeCount = uniqueJobs.filter(j => j.safety?.riskLevel === 'VERIFIED_SAFE').length;
-  const averageScore = uniqueJobs.length > 0 
-    ? Math.round(uniqueJobs.reduce((acc, j) => acc + j.matchScore, 0) / uniqueJobs.length)
-    : 0;
+  const highMatchCount = uniqueJobs.filter((j) => j.matchScore >= 80).length;
+  const urgentCount = uniqueJobs.filter((j) => j.urgent).length;
+  const directEmailCount = uniqueJobs.filter((j) => j.instructions?.hasDirectEmail).length;
+  const safeCount = uniqueJobs.filter((j) => j.safety?.riskLevel === 'VERIFIED_SAFE').length;
+  const averageScore =
+    uniqueJobs.length > 0
+      ? Math.round(uniqueJobs.reduce((acc, j) => acc + j.matchScore, 0) / uniqueJobs.length)
+      : 0;
 
   return {
     timestamp: now.toISOString(),

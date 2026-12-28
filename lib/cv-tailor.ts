@@ -9,20 +9,22 @@ export function analyzeATSMatch(job: {
   const text = `${job.title} ${job.tags.join(' ')} ${job.description}`.toLowerCase();
   const candidate = DEFAULT_CANDIDATE;
 
+  // Strictly verified skills present in Olumide's actual GitHub repositories
   const candidateKeywords = [
-    'typescript', 'next.js', 'react', 'python', 'fastapi', 'postgresql', 
-    'websockets', 'redis', 'timescaledb', 'opencv', 'three.js', 'docker', 
-    'full stack', 'backend', 'api', 'systems', 'fintech', 'sql', 'c',
-    'resend', 'email', 'ast', 'whatsapp', 'automotive', 'diagnostics', 'escrow'
+    'typescript', 'javascript', 'next.js', 'nextjs', 'react', 'vite', 'tailwind',
+    'node.js', 'nodejs', 'express', 'python', 'fastapi', 'pydantic', 'asyncio',
+    'postgresql', 'postgres', 'supabase', 'sql', 'sqlite', 'cloudflare', 'd1',
+    'workers', 'paystack', 'webhooks', 'rest', 'api', 'full stack', 'full-stack',
+    'backend', 'frontend', 'whatsapp', 'resend', 'email', 'html', 'css', 'git',
   ];
 
   const commonTechList = [
-    'typescript', 'javascript', 'python', 'next.js', 'react', 'node.js', 'fastapi',
-    'django', 'flask', 'postgresql', 'postgres', 'redis', 'timescaledb', 'sql',
-    'mongodb', 'graphql', 'rest', 'websockets', 'grpc', 'docker', 'kubernetes',
-    'aws', 'gcp', 'cloud', 'ci/cd', 'git', 'linux', 'three.js', 'webgl', 'opencv',
-    'microservices', 'kafka', 'testing', 'tdd', 'architecture', 'resend', 'email',
-    'whatsapp', 'ai', 'llm', 'ast', 'linter', 'escrow', 'paystack'
+    'typescript', 'javascript', 'python', 'next.js', 'react', 'vite', 'node.js',
+    'express', 'fastapi', 'django', 'flask', 'rails', 'ruby', 'go', 'golang',
+    'rust', 'java', 'kotlin', 'swift', 'c#', '.net', 'php', 'laravel',
+    'postgresql', 'postgres', 'supabase', 'mysql', 'mongodb', 'redis', 'sql',
+    'graphql', 'rest', 'cloudflare', 'aws', 'gcp', 'docker', 'kubernetes',
+    'tailwind', 'paystack', 'stripe', 'webhooks', 'whatsapp', 'resend', 'ai', 'llm',
   ];
 
   const matchingKeywords: string[] = [];
@@ -30,7 +32,10 @@ export function analyzeATSMatch(job: {
 
   for (const tech of commonTechList) {
     if (text.includes(tech)) {
-      if (candidateKeywords.includes(tech) || candidate.coreStack.some(s => s.toLowerCase().includes(tech))) {
+      if (
+        candidateKeywords.includes(tech) ||
+        candidate.coreStack.some((s) => s.toLowerCase().includes(tech))
+      ) {
         matchingKeywords.push(tech);
       } else {
         missingKeywords.push(tech);
@@ -38,53 +43,65 @@ export function analyzeATSMatch(job: {
     }
   }
 
-  // ATS Score calculation based on keyword overlap
   const totalRelevant = matchingKeywords.length + missingKeywords.length;
-  let atsScore = 82;
+  let atsScore = 60;
   if (totalRelevant > 0) {
-    atsScore = Math.round((matchingKeywords.length / totalRelevant) * 40) + 58;
+    atsScore = Math.round((matchingKeywords.length / totalRelevant) * 65) + 30;
   }
-  atsScore = Math.min(Math.max(atsScore, 75), 99);
+  atsScore = Math.min(Math.max(atsScore, 35), 96);
 
-  const isPythonFocus = text.includes('python') || text.includes('fastapi') || text.includes('quant');
-  const isEmailFocus = text.includes('email') || text.includes('resend') || text.includes('telemetry');
-  const isAIFocus = text.includes('ai') || text.includes('whatsapp') || text.includes('nlp');
+  const isPythonFocus = text.includes('python') || text.includes('fastapi');
+  const isFrontendFocus = text.includes('frontend') || text.includes('react') || text.includes('next.js');
+  const isBackendFocus = text.includes('backend') || text.includes('node.js') || text.includes('express');
 
-  let recommendedHeadline = 'Full-Stack Systems Engineer & Next.js/TypeScript Architect';
-  if (isPythonFocus) {
-    recommendedHeadline = 'High-Performance Python & Distributed Systems Engineer';
-  } else if (isEmailFocus) {
-    recommendedHeadline = 'Developer Infrastructure & Email Telemetry Architect';
-  } else if (isAIFocus) {
-    recommendedHeadline = 'Lead AI Systems Architect & Full-Stack Engineer';
+  let recommendedHeadline = 'Full-Stack Software Engineer (TypeScript · Next.js · Node.js · Python)';
+  if (isPythonFocus && !isFrontendFocus) {
+    recommendedHeadline = 'Python & FastAPI Backend Engineer';
+  } else if (isFrontendFocus && !isBackendFocus) {
+    recommendedHeadline = 'Frontend & Full-Stack Engineer (React · Next.js · TypeScript)';
+  } else if (isBackendFocus) {
+    recommendedHeadline = 'Full-Stack & Node.js Backend Engineer (Express · Postgres · Webhooks)';
   }
 
-  const matchedStr = matchingKeywords.length > 0 ? matchingKeywords.slice(0, 5).join(', ') : 'distributed systems and full-stack architecture';
+  const matchedStr =
+    matchingKeywords.length > 0
+      ? matchingKeywords.slice(0, 5).join(', ')
+      : 'TypeScript, Next.js, Node.js, and Python/FastAPI';
 
-  const tailoredSummary = `High-Velocity Lead Systems Architect with a Mechanical Engineering foundation from Obafemi Awolowo University (OAU), specializing in ${matchedStr}. Proven track record shipping 20+ production platforms under strict latency, concurrency, and reliability constraints—including GOD'S EYE (satellite earth observation & <100ms MT5 algorithmic execution), Resend Mission Control (real-time inbound MIME streaming & AST email linters), AutoCare AI (multilingual WhatsApp diagnostics), and ChopOS (merchant POS with PostgreSQL row-level locks). Prepared for immediate, high-impact remote contribution.`;
+  const tailoredSummary = `Full-Stack Software Engineer (B.Sc. Mechanical Engineering, Obafemi Awolowo University) building practical web apps, payment/booking backends, and async Python APIs using ${matchedStr}. Shipped real production tools across Next.js App Router, Node.js/Express with HMAC-SHA512 Paystack webhook verification, Supabase/Cloudflare D1 persistence, and FastAPI WhatsApp automation.`;
 
   return {
     atsScore,
     matchingKeywords,
-    missingKeywords: missingKeywords.slice(0, 4),
+    missingKeywords: missingKeywords.slice(0, 5),
     recommendedHeadline,
     tailoredSummary,
   };
 }
 
-export function generateTailoredCvHtml(job: RemoteJob, customCandidate?: typeof DEFAULT_CANDIDATE): string {
+export function generateTailoredCvHtml(
+  job: RemoteJob,
+  customCandidate?: typeof DEFAULT_CANDIDATE
+): string {
   const candidate = customCandidate || DEFAULT_CANDIDATE;
   const ats = analyzeATSMatch(job);
 
-  // Score projects by relevance to job description
   const jobWords = `${job.title} ${job.tags.join(' ')} ${job.description}`.toLowerCase();
   const sortedProjects = [...candidate.keyProjects].sort((a, b) => {
     let scoreA = 0;
     let scoreB = 0;
-    a.relevanceTags.forEach(t => { if (jobWords.includes(t.toLowerCase())) scoreA += 1; });
-    a.tech.forEach(t => { if (jobWords.includes(t.toLowerCase())) scoreA += 2; });
-    b.relevanceTags.forEach(t => { if (jobWords.includes(t.toLowerCase())) scoreB += 1; });
-    b.tech.forEach(t => { if (jobWords.includes(t.toLowerCase())) scoreB += 2; });
+    a.relevanceTags.forEach((t) => {
+      if (jobWords.includes(t.toLowerCase())) scoreA += 1;
+    });
+    a.tech.forEach((t) => {
+      if (jobWords.includes(t.toLowerCase())) scoreA += 2;
+    });
+    b.relevanceTags.forEach((t) => {
+      if (jobWords.includes(t.toLowerCase())) scoreB += 1;
+    });
+    b.tech.forEach((t) => {
+      if (jobWords.includes(t.toLowerCase())) scoreB += 2;
+    });
     return scoreB - scoreA;
   });
 
@@ -124,7 +141,7 @@ export function generateTailoredCvHtml(job: RemoteJob, customCandidate?: typeof 
         <div>
           <strong>ATS Match Rating: ${ats.atsScore}%</strong> · Tailored for <strong>${job.company}</strong> (${job.title})
         </div>
-        <button class="btn-print" onclick="window.print()">🖨️ Print / Save as PDF</button>
+        <button class="btn-print" onclick="window.print()">Print / Save as PDF</button>
       </div>
 
       <div class="cv-card">
@@ -132,34 +149,36 @@ export function generateTailoredCvHtml(job: RemoteJob, customCandidate?: typeof 
           <h1>${candidate.name}</h1>
           <div class="headline">${ats.recommendedHeadline}</div>
           <div class="contacts">
-            <span>📍 ${candidate.location}</span>
-            <span>✉️ <a href="mailto:${candidate.email}">${candidate.email}</a></span>
-            <span>📞 <a href="tel:${candidate.phone}">${candidate.phone}</a></span>
-            <span>🌐 <a href="${candidate.portfolioUrl}">Portfolio (20+ Systems)</a></span>
-            <span>⚡ <a href="${candidate.githubUrl}">GitHub</a></span>
-            <span>💼 <a href="${candidate.linkedinUrl}">LinkedIn</a></span>
+            <span>${candidate.location}</span>
+            <span><a href="mailto:${candidate.email}">${candidate.email}</a></span>
+            <span><a href="tel:${candidate.phone}">${candidate.phone}</a></span>
+            <span><a href="${candidate.portfolioUrl}">Portfolio</a></span>
+            <span><a href="${candidate.githubUrl}">GitHub</a></span>
+            <span><a href="${candidate.linkedinUrl}">LinkedIn</a></span>
           </div>
         </header>
 
         <section>
           <div class="section-title">Professional Summary</div>
-          <p style="font-size: 8.5pt; color: #334155; text-align: justify; line-height: 1.4;">${ats.tailoredSummary}</p>
+          <p style="font-size: 8.5pt; color: #334155; line-height: 1.4;">${ats.tailoredSummary}</p>
         </section>
 
         <section>
-          <div class="section-title">Core Technical Proficiencies</div>
+          <div class="section-title">Verified Technical Stack</div>
           <p style="font-size: 8pt; color: #475569; line-height: 1.45;">
-            <strong>Languages & Runtimes:</strong> Python 3.12 (asyncio, uv), TypeScript, JavaScript (ESNext), SQL, C (FFI), Bash<br/>
-            <strong>Distributed & Cloud:</strong> Next.js 15, FastAPI, Node.js, WebSockets, TimescaleDB, Redis Streams, Docker, Vercel Edge<br/>
-            <strong>Developer Infrastructure:</strong> Resend Inbound Webhooks, React Email AST Linters, RFC 5322 MIME Parsers, DNS Reputation Sentry<br/>
-            <strong>FinTech & Concurrency:</strong> Paystack Split Subaccounts, Row-Level Locking (SELECT FOR UPDATE), MetaTrader MT5 C Bridges<br/>
-            <strong>Computer Vision & AI:</strong> OpenCV (Hough Circle SAR Analysis), WhatsApp Cloud API, Multilingual Decision Trees, Three.js WebGL
+            <strong>Frontend:</strong> TypeScript, JavaScript (ES6+), Next.js (App Router), React, Vite, Tailwind CSS, HTML5/CSS3<br/>
+            <strong>Backend &amp; APIs:</strong> Node.js, Express, Python 3.12, FastAPI, Pydantic v2, AsyncIO, SQLModel<br/>
+            <strong>Data &amp; Cloud:</strong> PostgreSQL, Supabase, Cloudflare Workers &amp; D1, Google Sheets API<br/>
+            <strong>Integrations:</strong> Paystack Checkout &amp; HMAC-SHA512 Webhooks, Resend API, WhatsApp Cloud API, Leaflet GPS
           </p>
         </section>
 
         <section>
-          <div class="section-title">Targeted Systems & Production Track Record</div>
-          ${sortedProjects.slice(0, 5).map(proj => `
+          <div class="section-title">Selected Shipped Projects</div>
+          ${sortedProjects
+            .slice(0, 5)
+            .map(
+              (proj) => `
             <div class="job-item">
               <div class="job-header">
                 <span>${proj.name}</span>
@@ -167,22 +186,21 @@ export function generateTailoredCvHtml(job: RemoteJob, customCandidate?: typeof 
               </div>
               <p style="font-size: 8pt; color: #475569; margin: 1px 0;">${proj.description}</p>
               <ul>
-                <li><strong>Core Metrics:</strong> ${proj.metrics}</li>
-                <li><strong>Architecture & Stack:</strong> ${proj.tech.join(' · ')}</li>
+                <li><strong>Outcome:</strong> ${proj.metrics}</li>
+                <li><strong>Stack:</strong> ${proj.tech.join(' · ')}</li>
               </ul>
             </div>
-          `).join('')}
+          `
+            )
+            .join('')}
         </section>
 
         <section>
-          <div class="section-title">Education & Mechanical Rigor</div>
+          <div class="section-title">Education</div>
           <div class="job-header">
-            <span>Bachelor of Science (B.Sc.) in Mechanical Engineering</span>
+            <span>B.Sc. Mechanical Engineering</span>
             <span style="font-weight: 500; font-size: 8pt; color: #64748b;">Obafemi Awolowo University (OAU)</span>
           </div>
-          <p style="font-size: 8pt; color: #64748b; margin-top: 2px;">
-            Applies physical machine analysis—stress limits, equilibrium states, fluid flow, and feedback loops—directly to modern distributed software engineering.
-          </p>
         </section>
       </div>
     </body>

@@ -1,10 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchRemoteJobs } from '@/lib/job-engine';
-import { sendDailyDigest } from '@/lib/mailer';
 import { DEFAULT_CANDIDATE } from '@/lib/profile';
 import { generateApplicationPackage } from '@/lib/pitch-generator';
-import { sendApplicationOnBehalf, sendFormReminderDigest, FormReminderItem } from '@/lib/outbound-mailer';
-import { checkSuppression } from '@/lib/suppression-list';
+import {
+  sendApplicationOnBehalf,
+  sendFormReminderDigest,
+  sendPlainPersonalOutreach,
+  FormReminderItem,
+} from '@/lib/outbound-mailer';
+import {
+  DISCOVERY_PRESETS,
+  auditBusinessWebsite,
+  discoverBusinessesFromOSM,
+} from '@/lib/website-auditor';
+import {
+  d1CountSentToday,
+  d1HasLeadDomain,
+  d1UpdateWorkflowLeadStatus,
+  d1UpsertWorkflowLead,
+} from '@/lib/d1-client';
 import {
   recordApplicationAsync,
   isAlreadyApplied,
@@ -15,133 +29,144 @@ import {
   appendEngineLog,
   getStorageHealth,
 } from '@/lib/tracker';
+import { getEnvVar } from '@/lib/cf-env';
+import { checkSuppression } from '@/lib/suppression-list';
 import { RemoteJob, ApplicationRecord } from '@/types/job';
-import { getQuotaStatus, canDispatch } from '@/lib/quota-tracker';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
-  return handleJobAlert(req);
+  return handleScheduledSweep(req);
 }
 
 export async function POST(req: NextRequest) {
-  return handleJobAlert(req);
+  return handleScheduledSweep(req);
 }
 
 function selectDiverseUniqueCompanies(jobs: RemoteJob[], limit: number): RemoteJob[] {
   const seenCompanies = new Set<string>();
   const seenDomains = new Set<string>();
   const selected: RemoteJob[] = [];
-
   const sorted = [...jobs].sort((a, b) => b.matchScore - a.matchScore);
 
   for (const job of sorted) {
     if (checkSuppression({ company: job.company, recipientEmail: job.instructions?.recipientEmail, jobUrl: job.applyUrl || job.url }).suppressed) {
       continue;
     }
-
     const cNorm = normalizeCompany(job.company);
     const domain = extractDomain(job.instructions?.recipientEmail) || extractDomain(job.url);
-
     if (cNorm && seenCompanies.has(cNorm)) continue;
     if (domain && seenDomains.has(domain)) continue;
-    if (isAlreadyApplied(job.id, job.company, job.title, job.instructions?.recipientEmail, job.applyUrl || job.url)) continue;
-
+    if (isAlreadyApplied(job.id, job.company, job.title, job.instructions?.recipientEmail, job.applyUrl || job.url)) {
+      continue;
+    }
     if (cNorm) seenCompanies.add(cNorm);
     if (domain) seenDomains.add(domain);
     selected.push(job);
-
     if (selected.length >= limit) break;
   }
 
   return selected;
 }
 
-async function handleJobAlert(req: NextRequest) {
-  const cronStartTime = Date.now();
-  const MAX_EXECUTION_MS = 25000;
+/**
+ * Dual-Track Scheduled Sweep (invoked by Cloudflare Cron Trigger 3x/day or on-demand):
+ * Track A: Discovers real SMBs via OpenStreetMap, audits live websites, drafts personalized
+ *          human pitches via Cloudflare Workers AI, and queues in D1 (or sends if AUTOPILOT_MODE=AUTO).
+ * Track B: Scans cleaned remote engineering feeds, queues Form Reminders in D1, and sends
+ *          direct-email apps when AUTOPILOT_MODE=AUTO and mailer secret is configured.
+ */
+async function handleScheduledSweep(req: NextRequest) {
+  const startMs = Date.now();
+  const autopilotMode = (getEnvVar('AUTOPILOT_MODE') || 'ASSISTED').toUpperCase();
+  const recipient = req.nextUrl.searchParams.get('email') || DEFAULT_CANDIDATE.email;
 
   try {
-    // Optional CRON_SECRET guard
-    if (process.env.CRON_SECRET) {
-      const authHeader = req.headers.get('authorization');
-      const querySecret = req.nextUrl.searchParams.get('secret');
-      if (authHeader !== `Bearer ${process.env.CRON_SECRET}` && querySecret !== process.env.CRON_SECRET) {
-        return NextResponse.json({ success: false, error: 'Unauthorized cron request' }, { status: 401 });
+    await syncPersistentHistory(undefined, true);
+    const storageHealth = getStorageHealth();
+    const sentToday = await d1CountSentToday();
+
+    // Rotate through discovery presets automatically across runs
+    const presetParam = req.nextUrl.searchParams.get('preset');
+    const slotIndex = Math.floor(Date.now() / (4 * 3600 * 1000)) % DISCOVERY_PRESETS.length;
+    const activePreset =
+      DISCOVERY_PRESETS.find((p) => p.id === presetParam) || DISCOVERY_PRESETS[slotIndex];
+
+    // ===== TRACK A: Automated Workflow-Gap Business Scout =====
+    const leadsQueued: string[] = [];
+    const leadsAutoSent: string[] = [];
+    let outreachRemaining = Math.max(0, 12 - sentToday.outreach);
+
+    const rawBusinesses = await discoverBusinessesFromOSM(activePreset.id, 10);
+    for (const biz of rawBusinesses) {
+      if (leadsQueued.length >= 3 || Date.now() - startMs > 18000) break;
+
+      let domain = '';
+      try {
+        domain = new URL(biz.website).hostname.replace(/^www\./, '').toLowerCase();
+      } catch {
+        continue;
+      }
+      if (await d1HasLeadDomain(domain)) continue;
+
+      const lead = await auditBusinessWebsite({
+        businessName: biz.name,
+        websiteUrl: biz.website,
+        niche: biz.niche,
+        region: biz.region,
+        knownEmail: biz.emailFromDirectory,
+      });
+
+      if (!lead) continue;
+      await d1UpsertWorkflowLead(lead);
+      leadsQueued.push(`${lead.businessName} (${lead.domain})`);
+
+      // In full AUTO mode, dispatch up to the safe daily outreach cap (12/day)
+      if (autopilotMode === 'AUTO' && outreachRemaining > 0 && lead.contactEmail && lead.mxVerified) {
+        const res = await sendPlainPersonalOutreach({
+          recipientEmail: lead.contactEmail,
+          subject: lead.pitchSubject,
+          textBody: lead.pitchBody,
+          companyName: lead.businessName,
+        });
+        await d1UpdateWorkflowLeadStatus(lead.id, {
+          status: res.success ? 'SENT' : 'DRAFT',
+          messageId: res.messageId,
+          errorMessage: res.error,
+          sentAt: res.success ? new Date().toISOString() : undefined,
+        });
+        if (res.success) {
+          outreachRemaining -= 1;
+          leadsAutoSent.push(`${lead.businessName} -> ${lead.contactEmail}`);
+        }
       }
     }
 
-    // 0. Sync persistent database history
-    await syncPersistentHistory(undefined, true);
-    const storageHealth = getStorageHealth();
-
+    // ===== TRACK B: Cleaned Remote Engineering Job Scout =====
     const scanResult = await fetchRemoteJobs();
-    const recipient = req.nextUrl.searchParams.get('email') || DEFAULT_CANDIDATE.email;
-
-    // SAFETY DEFAULT (ANTI-SPAM):
-    // Scheduled cron NEVER emails external companies behind your back unless ALLOW_CRON_AUTO_APPLY=true
-    // is explicitly set AND persistent dedup (Supabase or Gmail Sent Mail IMAP) passes fail-closed checks!
-    const allowAutonomousExternalEmails = process.env.ALLOW_CRON_AUTO_APPLY === 'true';
-    const isDigestOnly =
-      req.nextUrl.searchParams.get('digestOnly') === '1' ||
-      req.nextUrl.searchParams.get('digestOnly') === 'true';
-
-    const defaultBatchLimit = process.env.CRON_AUTO_APPLY_LIMIT || '3';
-    const batchLimit =
-      isDigestOnly || !allowAutonomousExternalEmails
-        ? 0
-        : parseInt(req.nextUrl.searchParams.get('limit') || defaultBatchLimit, 10);
-
-    // 1. Send Daily Digest to Olumide (filtering out permanently suppressed companies)
-    const safeVisibleJobs = scanResult.matchedJobs.filter(
-      (j) => !checkSuppression({ company: j.company, recipientEmail: j.instructions?.recipientEmail, jobUrl: j.applyUrl || j.url }).suppressed
-    );
-
-    const dispatchResult = await sendDailyDigest(
-      safeVisibleJobs,
-      scanResult.stats,
-      recipient
-    );
-
     const autoDispatched: string[] = [];
-    const failedDispatches: string[] = [];
-    const blockedDuplicates: string[] = [];
     const formRemindersLogged: string[] = [];
+    let jobAppsRemaining = Math.max(0, 10 - sentToday.jobApps);
 
-    if (!allowAutonomousExternalEmails && !isDigestOnly) {
-      await appendEngineLog({
-        level: 'INFO',
-        category: 'DEDUP',
-        message: '[CRON SAFE MODE] External auto-emails paused by default (set ALLOW_CRON_AUTO_APPLY=true to opt in). Sent Daily Digest & Form Reminders only.',
-      });
-    }
+    const directEmailJobs = scanResult.matchedJobs.filter(
+      (j) =>
+        j.instructions?.applicationRoute === 'DIRECT_EMAIL' &&
+        j.instructions?.hasDirectEmail &&
+        Boolean(j.instructions?.recipientEmail) &&
+        j.matchScore >= 75 &&
+        j.safety?.riskLevel === 'VERIFIED_SAFE' &&
+        !isAlreadyApplied(j.id, j.company, j.title, j.instructions?.recipientEmail, j.applyUrl || j.url)
+    );
 
-    if (!isDigestOnly && batchLimit > 0) {
-      const quota = getQuotaStatus();
+    const selectedDirect = selectDiverseUniqueCompanies(directEmailJobs, 3);
+    for (const job of selectedDirect) {
+      if (Date.now() - startMs > 25000) break;
+      const pkg = generateApplicationPackage(job);
 
-      const directEmailJobs = safeVisibleJobs.filter(
-        (j) =>
-          j.instructions?.applicationRoute === 'DIRECT_EMAIL' &&
-          j.instructions?.hasDirectEmail &&
-          Boolean(j.instructions?.recipientEmail) &&
-          j.matchScore >= 75 &&
-          j.safety?.riskLevel === 'VERIFIED_SAFE' &&
-          !isAlreadyApplied(j.id, j.company, j.title, j.instructions?.recipientEmail, j.applyUrl || j.url)
-      );
-
-      const safeBatchLimit = Math.min(batchLimit, quota.remainingJobApps);
-      const autoApplyTargets = selectDiverseUniqueCompanies(directEmailJobs, safeBatchLimit);
-
-      for (const job of autoApplyTargets) {
-        if (Date.now() - cronStartTime > MAX_EXECUTION_MS) break;
-        if (!canDispatch('JOB_APP').allowed) break;
-
-        const pkg = generateApplicationPackage(job);
+      if (autopilotMode === 'AUTO' && jobAppsRemaining > 0) {
         const res = await sendApplicationOnBehalf(job, pkg, undefined, 'JOB_APP');
-
         if (res.mode === 'DUPLICATE_BLOCKED' || res.mode === 'SUPPRESSED') {
-          blockedDuplicates.push(`${job.company}: ${res.error || res.mode}`);
           await appendEngineLog({
             level: 'WARN',
             category: 'DEDUP',
@@ -152,7 +177,6 @@ async function handleJobAlert(req: NextRequest) {
           });
           continue;
         }
-
         const record: ApplicationRecord = {
           id: res.lockRecordId || `cron-app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           type: 'JOB_APP',
@@ -175,140 +199,85 @@ async function handleJobAlert(req: NextRequest) {
           errorMessage: res.error,
           complianceNotes: res.instructionsApplied,
         };
-
-        if (!res.supabaseLocked) {
+        if (!res.lockedInDb) {
           await recordApplicationAsync(record);
         }
-
         if (res.success) {
-          autoDispatched.push(`${job.company} (${job.title}) -> ${res.recipient}`);
-          await appendEngineLog({
-            level: 'SUCCESS',
-            category: 'DISPATCH',
-            company: job.company,
-            jobTitle: job.title,
-            target: res.recipient,
-            message: `[CRON] Verified email sent to ${res.recipient}`,
-          });
-        } else {
-          failedDispatches.push(`${job.company}: ${res.error || 'Failed'}`);
-          await appendEngineLog({
-            level: 'ERROR',
-            category: res.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
-            company: job.company,
-            jobTitle: job.title,
-            target: res.recipient,
-            message: `[CRON] Delivery blocked/failed`,
-            detail: res.error || res.note,
-          });
+          jobAppsRemaining -= 1;
+          autoDispatched.push(`${job.company} (${job.title})`);
         }
       }
     }
 
-    // 3. Form Reminders (sent ONLY to Olumide's own inbox — never spams companies!)
-    if (!isDigestOnly && Date.now() - cronStartTime < MAX_EXECUTION_MS) {
-      const formOnlyJobs = safeVisibleJobs.filter(
-        (j) =>
-          j.instructions?.applicationRoute === 'FORM_ONLY' &&
-          j.matchScore >= 80 &&
-          j.safety?.riskLevel === 'VERIFIED_SAFE' &&
-          !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
-      );
+    // Queue top Form-Only matched engineering roles into D1
+    const formOnlyJobs = scanResult.matchedJobs.filter(
+      (j) =>
+        j.instructions?.applicationRoute === 'FORM_ONLY' &&
+        j.matchScore >= 75 &&
+        j.safety?.riskLevel === 'VERIFIED_SAFE' &&
+        !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
+    );
 
-      const formTargets = selectDiverseUniqueCompanies(formOnlyJobs, 5);
-      const reminderItems: FormReminderItem[] = [];
-
-      for (const job of formTargets) {
-        const pkg = generateApplicationPackage(job);
-        reminderItems.push({ job, pkg });
-
-        const remRecord: ApplicationRecord = {
-          id: `cron-form-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          type: 'FORM_REMINDER',
-          jobId: job.id,
-          company: job.company,
-          jobTitle: job.title,
-          recipientEmail: '',
-          actualDeliveredTo: recipient,
-          deliveryMode: 'FORM_REMINDER_EMAIL',
-          applyUrl: job.applyUrl || job.url,
-          canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
-          subject: `Form Apply Reminder: ${job.title} at ${job.company}`,
-          status: 'FORM_REMINDER',
-          sentAt: new Date().toISOString(),
-          cvAttached: pkg.recommendedCVFile,
-          hookPitch: pkg.hookPitch,
-          prewrittenAnswers: pkg.instructions.requiredAnswers,
-          complianceNotes: pkg.instructions.detectedInstructions,
-        };
-
-        const saved = await recordApplicationAsync(remRecord);
-        if (!saved.duplicateBlocked) {
-          formRemindersLogged.push(`${job.company} (${job.title})`);
-        }
-      }
-
-      if (reminderItems.length > 0) {
-        const remDispatch = await sendFormReminderDigest(reminderItems, recipient);
-        await appendEngineLog({
-          level: remDispatch.success ? 'SUCCESS' : 'WARN',
-          category: 'FORM_REMINDER',
-          target: recipient,
-          message: `[CRON] ${remDispatch.note}`,
-          detail: remDispatch.error,
-        });
+    const formTargets = selectDiverseUniqueCompanies(formOnlyJobs, 4);
+    const reminderItems: FormReminderItem[] = [];
+    for (const job of formTargets) {
+      const pkg = generateApplicationPackage(job);
+      reminderItems.push({ job, pkg });
+      const remRecord: ApplicationRecord = {
+        id: `cron-form-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        type: 'FORM_REMINDER',
+        jobId: job.id,
+        company: job.company,
+        jobTitle: job.title,
+        recipientEmail: '',
+        actualDeliveredTo: recipient,
+        deliveryMode: 'FORM_REMINDER_EMAIL',
+        applyUrl: job.applyUrl || job.url,
+        canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+        subject: `Form Apply Ready: ${job.title} at ${job.company}`,
+        status: 'FORM_REMINDER',
+        sentAt: new Date().toISOString(),
+        cvAttached: pkg.recommendedCVFile,
+        hookPitch: pkg.hookPitch,
+        prewrittenAnswers: pkg.instructions.requiredAnswers,
+        complianceNotes: pkg.instructions.detectedInstructions,
+      };
+      const saved = await recordApplicationAsync(remRecord);
+      if (!saved.duplicateBlocked) {
+        formRemindersLogged.push(`${job.company} (${job.title})`);
       }
     }
 
-    const isFullRequested = req.nextUrl.searchParams.get('full') === '1';
-
-    if (isFullRequested) {
-      return NextResponse.json({
-        success: true,
-        timestamp: new Date().toISOString(),
-        recipient,
-        cronExternalAutoApplyEnabled: allowAutonomousExternalEmails,
-        storageHealth,
-        scannedCount: scanResult.totalScanned,
-        highMatchCount: scanResult.stats.highMatchCount,
-        autoAppliedJobs: autoDispatched,
-        blockedDuplicates,
-        failedDispatches,
-        formReminders: formRemindersLogged,
-        digestDispatch: {
-          success: dispatchResult.success,
-          provider: dispatchResult.provider,
-          recipient: dispatchResult.recipient,
-          jobCount: dispatchResult.jobCount,
-          note: dispatchResult.note,
-        },
-      });
+    if (reminderItems.length > 0) {
+      await sendFormReminderDigest(reminderItems, recipient);
     }
+
+    await appendEngineLog({
+      level: 'SUCCESS',
+      category: 'CRON',
+      message: `Scheduled sweep (${autopilotMode}) · Preset: ${activePreset.label} · ${leadsQueued.length} business draft(s), ${leadsAutoSent.length} outreach sent, ${autoDispatched.length} job app(s) sent, ${formRemindersLogged.length} form role(s) queued`,
+    });
 
     return NextResponse.json({
       status: 'ok',
-      cronAutoApply: allowAutonomousExternalEmails ? 'enabled' : 'paused_safe_mode',
+      autopilotMode,
       storage: storageHealth.backend,
-      scanned: scanResult.totalScanned,
-      applied: autoDispatched.length,
-      blockedDuplicates: blockedDuplicates.length,
-      failed: failedDispatches.length,
-      formReminders: formRemindersLogged.length,
-      digest: dispatchResult.provider || 'SENT',
-      durationMs: Date.now() - cronStartTime,
+      presetUsed: activePreset.id,
+      businessLeadsQueued: leadsQueued,
+      businessLeadsAutoSent: leadsAutoSent,
+      jobsScanned: scanResult.totalScanned,
+      jobAppsSent: autoDispatched,
+      formRemindersLogged,
+      durationMs: Date.now() - startMs,
     });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : 'Cron job execution failed';
-    console.error('Cron job error:', errorMsg);
+    const errorMsg = err instanceof Error ? err.message : 'Cron sweep failed';
     await appendEngineLog({
       level: 'ERROR',
-      category: 'DISPATCH',
-      message: 'Daily cron failed',
+      category: 'CRON',
+      message: 'Scheduled sweep error',
       detail: errorMsg,
     });
-    return NextResponse.json(
-      { success: false, error: errorMsg, status: 'error' },
-      { status: 500 }
-    );
+    return NextResponse.json({ status: 'error', error: errorMsg }, { status: 500 });
   }
 }

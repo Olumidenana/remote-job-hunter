@@ -1,46 +1,37 @@
 import { NextResponse } from 'next/server';
 import { getQuotaStatus } from '@/lib/quota-tracker';
+import { d1CountSentToday, getD1 } from '@/lib/d1-client';
+import { getEnvVar } from '@/lib/cf-env';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const quota = getQuotaStatus();
-  let resendEmails: any[] = [];
-  let resendStatus: string = 'NO_KEY';
+  const baseQuota = getQuotaStatus();
+  const d1Today = getD1() ? await d1CountSentToday() : null;
 
-  const apiKey = process.env.RESEND_API_KEY;
-  if (apiKey) {
-    try {
-      const res = await fetch('https://api.resend.com/emails?limit=100', {
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-      });
-      resendStatus = `HTTP_${res.status}`;
-      if (res.ok) {
-        const data = await res.json();
-        resendEmails = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
-      } else {
-        const errText = await res.text();
-        resendStatus = `ERR_${res.status}_${errText.slice(0, 100)}`;
-      }
-    } catch (e: any) {
-      resendStatus = `EXCEPTION_${e?.message || e}`;
-    }
-  }
+  const jobAppCount = d1Today ? Math.max(baseQuota.jobAppCount, d1Today.jobApps) : baseQuota.jobAppCount;
+  const outreachCount = d1Today ? Math.max(baseQuota.outreachCount, d1Today.outreach) : baseQuota.outreachCount;
+  const totalSent = jobAppCount + outreachCount + (baseQuota.digestCount || 0);
+
+  const quota = {
+    ...baseQuota,
+    jobAppCount,
+    outreachCount,
+    totalSent,
+    remainingTotal: Math.max(0, baseQuota.dailyLimit - totalSent),
+    remainingJobApps: Math.max(0, baseQuota.jobAppBudget - jobAppCount),
+    remainingOutreach: Math.max(0, baseQuota.outreachBudget - outreachCount),
+  };
+
+  const apiKey = getEnvVar('RESEND_API_KEY');
+  const autopilotMode = (getEnvVar('AUTOPILOT_MODE') || 'ASSISTED').toUpperCase();
 
   return NextResponse.json({
     success: true,
     quota,
-    hasResendKey: !!apiKey,
-    resendStatus,
-    totalDispatchedInResend: resendEmails.length,
-    sentEmails: resendEmails.map(e => ({
-      id: e.id,
-      to: e.to,
-      subject: e.subject,
-      created_at: e.created_at,
-    })),
+    autopilotMode,
+    d1Connected: Boolean(getD1()),
+    hasResendKey: Boolean(apiKey),
+    resendStatus: apiKey ? 'CONFIGURED' : 'NO_KEY',
   });
 }

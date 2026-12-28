@@ -2,7 +2,7 @@
 
 import React from 'react';
 import { CandidateProfile } from '@/types/job';
-import { ExternalLink, Github, Mail, Phone, MapPin, Sparkles, Code2, Globe, ShieldAlert, Cpu } from 'lucide-react';
+import { ExternalLink, Github, Mail, Phone, MapPin, Code2, Globe, CheckCircle2 } from 'lucide-react';
 
 interface CandidateHeaderProps {
   candidate: CandidateProfile & {
@@ -31,9 +31,9 @@ export function CandidateHeader({ candidate, onRefreshProfile }: CandidateHeader
       setIsSyncing(false);
     }
   };
+
   return (
     <header className="bg-slate-900 border-b border-slate-800 text-white p-6 sm:p-8 rounded-2xl shadow-xl mb-8 relative overflow-hidden">
-      {/* Background glow effect */}
       <div className="absolute top-0 right-0 -mt-12 -mr-12 w-96 h-96 bg-cyan-500/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-0 left-1/3 -mb-12 w-80 h-80 bg-blue-600/10 rounded-full blur-3xl pointer-events-none" />
 
@@ -42,11 +42,11 @@ export function CandidateHeader({ candidate, onRefreshProfile }: CandidateHeader
           <div className="flex flex-wrap items-center gap-3 mb-2">
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              Available for Immediate Remote Hire This Week
+              Available for Remote Engineering &amp; Workflow Automation Builds
             </span>
-            <span className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-amber-300 bg-amber-950/60 px-3 py-1 rounded-full border border-amber-800/60 shadow-sm">
-              <Cpu className="w-3.5 h-3.5 text-amber-400" />
-              Flagship: GOD'S EYE Sovereign Engine
+            <span className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-cyan-300 bg-cyan-950/60 px-3 py-1 rounded-full border border-cyan-800/60 shadow-sm">
+              <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400" />
+              Verified GitHub Stack Only
             </span>
             <span className="inline-flex items-center gap-1 text-xs font-mono text-slate-400 bg-slate-800/80 px-2.5 py-1 rounded-md border border-slate-700">
               <Github className="w-3.5 h-3.5 text-slate-300" />
@@ -90,21 +90,20 @@ export function CandidateHeader({ candidate, onRefreshProfile }: CandidateHeader
           </div>
         </div>
 
-        {/* Live GitHub & Verified Production Systems */}
         <div className="bg-slate-800/70 backdrop-blur border border-slate-700/60 rounded-xl p-4 sm:p-5 flex flex-col justify-between max-w-md w-full">
           <div className="flex items-center justify-between mb-3">
             <span className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
               <Code2 className="w-4 h-4 text-cyan-400" />
-              Verified Sovereign Stack
+              Core Verified Stack
             </span>
             <span className="text-xs text-slate-400 font-mono">
-              {candidate.githubStats?.publicRepos ?? 18} Repos
+              {candidate.githubStats?.publicRepos ?? 27} Public Repos
             </span>
           </div>
 
           <div className="flex items-center justify-between text-[11px] text-cyan-300 font-mono bg-slate-900/90 px-2.5 py-1.5 rounded-lg border border-slate-700/80 mb-3">
             <span className="truncate max-w-[220px]">
-              ⚡ Pushed: <span className="text-white font-bold">{candidate.githubStats?.latestPushedRepo || 'remote-job-hunter'}</span>
+              Latest push: <span className="text-white font-bold">{candidate.githubStats?.latestPushedRepo || 'remote-job-hunter'}</span>
             </span>
             <button
               onClick={handleSync}
@@ -124,16 +123,14 @@ export function CandidateHeader({ candidate, onRefreshProfile }: CandidateHeader
                 {tech}
               </span>
             ))}
-            <span className="px-2 py-0.5 rounded text-xs text-slate-400">+6 more</span>
           </div>
 
           <div className="text-xs text-slate-300 border-t border-slate-700/50 pt-2 flex flex-col gap-1">
-            <div className="flex items-center justify-between text-amber-300 font-medium">
-              <span>⚡ GOD'S EYE: Satellite SAR + MT5/FIX</span>
-              <span className="text-emerald-400 text-[11px]">100% Tested</span>
+            <div className="flex items-center justify-between text-emerald-300 font-medium">
+              <span>Paystack &amp; Booking Backends · FastAPI · Next.js</span>
             </div>
             <div className="text-slate-400 text-[11px]">
-              ChopOS (PostgreSQL Locks) · ICT Flux (73+ WS) · ToonForge
+              AutoCare AI · Ojaja Cinemas · SMB Commerce Suite · Motion OAU
             </div>
           </div>
         </div>

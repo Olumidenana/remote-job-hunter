@@ -1,452 +1,697 @@
 'use client';
 
-import React, { useState } from 'react';
-import {
-  OutreachTarget,
-  OutreachSector,
-  CURATED_OUTREACH_TARGETS,
-  generateDiagnosticPitch,
-  createCustomOutreachTarget,
-} from '@/lib/outreach-engine';
+import React, { useEffect, useState } from 'react';
+import { WorkflowLead } from '@/types/job';
 import {
   Globe2,
   AlertTriangle,
   CheckCircle2,
   Send,
   Mail,
-  Paperclip,
   Zap,
   Building2,
-  ShieldAlert,
-  ChevronDown,
-  ChevronUp,
-  Cpu,
-  PlusCircle,
+  RefreshCw,
   Copy,
   Check,
+  ExternalLink,
+  Search,
+  Sparkles,
+  Trash2,
+  Save,
+  ShieldCheck,
 } from 'lucide-react';
+
+interface PresetItem {
+  id: string;
+  label: string;
+  niche: string;
+  region: string;
+}
 
 interface OutreachSectionProps {
   onDispatched?: () => void;
 }
 
 export function OutreachSection({ onDispatched }: OutreachSectionProps) {
-  const [selectedSector, setSelectedSector] = useState<'ALL' | OutreachSector>('ALL');
-  const [targets, setTargets] = useState<OutreachTarget[]>(CURATED_OUTREACH_TARGETS);
-  const [expandedTargetId, setExpandedTargetId] = useState<string | null>(null);
-  const [isSendingId, setIsSendingId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ id: string; message: string; success: boolean } | null>(null);
-  const [copiedPitchId, setCopiedPitchId] = useState<string | null>(null);
+  const [leads, setLeads] = useState<WorkflowLead[]>([]);
+  const [presets, setPresets] = useState<PresetItem[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('lagos-food');
+  const [autopilotMode, setAutopilotMode] = useState<string>('ASSISTED');
+  const [statusFilter, setStatusFilter] = useState<'DRAFT' | 'SENT' | 'ALL'>('DRAFT');
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isScouting, setIsScouting] = useState<boolean>(false);
+  const [scoutMessage, setScoutMessage] = useState<{ text: string; success: boolean } | null>(null);
 
-  // Custom Target Form State
-  const [showCustomForm, setShowCustomForm] = useState(true);
-  const [customCompany, setCustomCompany] = useState('');
-  const [customDomain, setCustomDomain] = useState('');
+  // Per-card editable drafts
+  const [edits, setEdits] = useState<
+    Record<string, { email: string; subject: string; body: string }>
+  >({});
+  const [busyLeadId, setBusyLeadId] = useState<string | null>(null);
+  const [cardFeedback, setCardFeedback] = useState<
+    Record<string, { text: string; success: boolean }>
+  >({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Single custom URL auditor
+  const [showUrlForm, setShowUrlForm] = useState(false);
+  const [customUrl, setCustomUrl] = useState('');
+  const [customName, setCustomName] = useState('');
+  const [customNiche, setCustomNiche] = useState('Food & Hospitality');
+  const [customRegion, setCustomRegion] = useState('Lagos, Nigeria');
   const [customEmail, setCustomEmail] = useState('');
-  const [customSector, setCustomSector] = useState<OutreachSector>('FINTECH_PAYMENTS');
-  const [customProblem, setCustomProblem] = useState('');
 
-  const filteredTargets = selectedSector === 'ALL'
-    ? targets
-    : targets.filter(t => t.sector === selectedSector);
+  const syncEditsFromLeads = (list: WorkflowLead[]) => {
+    setEdits((prev) => {
+      const next = { ...prev };
+      for (const l of list) {
+        if (!next[l.id]) {
+          next[l.id] = {
+            email: l.contactEmail || '',
+            subject: l.pitchSubject || '',
+            body: l.pitchBody || '',
+          };
+        }
+      }
+      return next;
+    });
+  };
 
-  const handleDispatch = async (target: OutreachTarget) => {
-    setIsSendingId(target.id);
-    setFeedback(null);
+  const fetchLeads = async () => {
+    setIsLoading(true);
     try {
-      const res = await fetch('/api/outreach/dispatch', {
+      const res = await fetch('/api/workflow-scout');
+      const data = await res.json();
+      if (data.success) {
+        setLeads(data.leads || []);
+        syncEditsFromLeads(data.leads || []);
+        if (Array.isArray(data.presets) && data.presets.length > 0) {
+          setPresets(data.presets);
+        }
+        if (data.autopilotMode) setAutopilotMode(data.autopilotMode);
+      }
+    } catch {
+      // Ignore temporary fetch issues
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchLeads();
+  }, []);
+
+  const handleRunScout = async () => {
+    setIsScouting(true);
+    setScoutMessage(null);
+    try {
+      const res = await fetch('/api/workflow-scout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target }),
+        body: JSON.stringify({ presetId: selectedPresetId, limit: 4 }),
       });
       const data = await res.json();
       if (data.success) {
-        setFeedback({
-          id: target.id,
-          message: data.message || `Diagnostic Pitch sent to ${target.contactEmail}!`,
-          success: true,
-        });
+        setLeads(data.leads || []);
+        syncEditsFromLeads(data.leads || []);
+        setScoutMessage({ text: data.message || 'Scout complete.', success: true });
         if (onDispatched) onDispatched();
       } else {
-        setFeedback({
-          id: target.id,
-          message: data.error || 'Failed to dispatch pitch',
-          success: false,
-        });
+        setScoutMessage({ text: data.error || 'Scout failed.', success: false });
       }
     } catch (err: unknown) {
-      const errorMsg = err instanceof Error ? err.message : 'Network error during outreach';
-      setFeedback({ id: target.id, message: errorMsg, success: false });
+      setScoutMessage({
+        text: err instanceof Error ? err.message : 'Network error during scout',
+        success: false,
+      });
     } finally {
-      setIsSendingId(null);
+      setIsScouting(false);
     }
   };
 
-  const handleAddCustomTarget = (e: React.FormEvent) => {
+  const handleAuditCustomUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customCompany || !customDomain || !customEmail) return;
-    const newTarget = createCustomOutreachTarget(
-      customCompany,
-      customDomain,
-      customEmail,
-      customSector,
-      customProblem || undefined
-    );
-    setTargets([newTarget, ...targets]);
-    setCustomCompany('');
-    setCustomDomain('');
-    setCustomEmail('');
-    setCustomProblem('');
-    setShowCustomForm(false);
-    setExpandedTargetId(newTarget.id);
-  };
-
-  const copyPitchText = (text: string, targetId: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedPitchId(targetId);
-    setTimeout(() => setCopiedPitchId(null), 2000);
-  };
-
-  const getSectorBadge = (sector: OutreachSector) => {
-    switch (sector) {
-      case 'FINTECH_PAYMENTS':
-        return <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/10 text-amber-400 border border-amber-500/30">FinTech & Escrow</span>;
-      case 'QUANT_TRADING':
-        return <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">Quant & Prop Desks</span>;
-      case 'SATELLITE_INTELLIGENCE':
-        return <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">Satellite SAR & Earth Obs</span>;
-      case 'HIGH_CONCURRENCY_SAAS':
-        return <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-purple-500/10 text-purple-400 border border-purple-500/30">High-Concurrency SaaS</span>;
-      case 'GEOSPATIAL_LOGISTICS':
-        return <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-blue-500/10 text-blue-400 border border-blue-500/30">Geospatial Logistics</span>;
+    if (!customUrl.trim()) return;
+    setIsScouting(true);
+    setScoutMessage(null);
+    try {
+      const res = await fetch('/api/workflow-scout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customUrl: customUrl.trim(),
+          customBusinessName: customName.trim() || undefined,
+          customNiche,
+          customRegion,
+          customEmail: customEmail.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setLeads(data.leads || []);
+        syncEditsFromLeads(data.leads || []);
+        setScoutMessage({ text: data.message, success: true });
+        setCustomUrl('');
+        setCustomName('');
+        setCustomEmail('');
+        setShowUrlForm(false);
+      } else {
+        setScoutMessage({ text: data.error || 'Audit failed.', success: false });
+      }
+    } catch (err: unknown) {
+      setScoutMessage({
+        text: err instanceof Error ? err.message : 'Network error auditing URL',
+        success: false,
+      });
+    } finally {
+      setIsScouting(false);
     }
   };
+
+  const runLeadAction = async (
+    lead: WorkflowLead,
+    action: 'UPDATE_DRAFT' | 'SEND' | 'MARK_SENT' | 'DISMISS'
+  ) => {
+    setBusyLeadId(lead.id);
+    const current = edits[lead.id] || {
+      email: lead.contactEmail,
+      subject: lead.pitchSubject,
+      body: lead.pitchBody,
+    };
+
+    try {
+      const res = await fetch('/api/workflow-scout/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          leadId: lead.id,
+          action,
+          contactEmail: current.email,
+          pitchSubject: current.subject,
+          pitchBody: current.body,
+        }),
+      });
+      const data = await res.json();
+      if (Array.isArray(data.leads)) {
+        setLeads(data.leads);
+      }
+      setCardFeedback((prev) => ({
+        ...prev,
+        [lead.id]: {
+          text: data.message || data.error || 'Updated',
+          success: Boolean(data.success),
+        },
+      }));
+      if (data.success && onDispatched) onDispatched();
+    } catch (err: unknown) {
+      setCardFeedback((prev) => ({
+        ...prev,
+        [lead.id]: {
+          text: err instanceof Error ? err.message : 'Request failed',
+          success: false,
+        },
+      }));
+    } finally {
+      setBusyLeadId(null);
+    }
+  };
+
+  const buildGmailComposeUrl = (email: string, subject: string, body: string) => {
+    return `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(
+      email
+    )}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  };
+
+  const copyText = (text: string, id: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  const draftCount = leads.filter((l) => l.status === 'DRAFT' || l.status === 'FAILED').length;
+  const sentCount = leads.filter((l) => l.status === 'SENT').length;
+
+  const visibleLeads = leads.filter((l) => {
+    if (l.status === 'DISMISSED') return false;
+    if (statusFilter === 'DRAFT') return l.status === 'DRAFT' || l.status === 'FAILED';
+    if (statusFilter === 'SENT') return l.status === 'SENT';
+    return true;
+  });
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 mb-8 shadow-xl relative overflow-hidden">
-      {/* Background Accent */}
-      <div className="absolute top-0 left-1/4 w-80 h-80 bg-red-600/5 rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute top-0 left-1/4 w-80 h-80 bg-emerald-600/5 rounded-full blur-3xl pointer-events-none" />
 
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
         <div>
-          <div className="flex items-center gap-2 mb-1.5">
-            <span className="text-xs font-mono font-bold text-red-400 bg-red-950/60 px-2.5 py-0.5 rounded border border-red-800/60 flex items-center gap-1.5">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              PROACTIVE HIGH-URGENCY OUTREACH
+          <div className="flex flex-wrap items-center gap-2 mb-1.5">
+            <span className="text-xs font-mono font-bold text-emerald-300 bg-emerald-950/60 px-2.5 py-0.5 rounded border border-emerald-700/60 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" />
+              WORKFLOW-GAP BUSINESS SCOUT · {autopilotMode === 'AUTO' ? 'FULL AUTO' : 'ASSISTED DRAFT QUEUE'}
             </span>
             <span className="text-xs font-mono text-slate-400">
-              • Global Sector Scans (FinTech, Quant, Defense, SaaS)
+              • Live Website Audits + Workers AI Human Pitches + Cloudflare D1 Dedup
             </span>
           </div>
           <h2 className="text-xl sm:text-2xl font-extrabold text-white flex items-center gap-2">
-            <Globe2 className="w-6 h-6 text-red-400" />
-            Global Problem-Solver &amp; Diagnostic Outreach Hunter
+            <Globe2 className="w-6 h-6 text-emerald-400" />
+            Automated Business Research &amp; Personalized Pitch Queue
           </h2>
           <p className="text-xs sm:text-sm text-slate-300 max-w-3xl mt-1">
-            Don't just wait for job boards. The engine actively hunts across industries, diagnoses catastrophic architectural bottlenecks (race conditions, latency bleed, AIS blind spots), and pitches Olumide Adeyemi-Nana's battle-tested production fixes.
+            Automatically finds real businesses (OpenStreetMap), audits their live websites for verifiable gaps (manual WhatsApp ordering, missing booking/Paystack checkout, slow mobile pages), verifies public emails via DNS MX, and drafts a short human pitch in your voice.
           </p>
         </div>
 
         <button
-          onClick={() => setShowCustomForm(!showCustomForm)}
-          className="inline-flex items-center gap-2 bg-gradient-to-r from-red-500 to-amber-500 hover:from-red-400 hover:to-amber-400 text-slate-950 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition cursor-pointer shadow-lg shadow-red-500/10 whitespace-nowrap self-start md:self-auto"
+          onClick={() => setShowUrlForm(!showUrlForm)}
+          className="inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer whitespace-nowrap self-start lg:self-auto"
         >
-          <PlusCircle className="w-4 h-4" />
-          {showCustomForm ? 'Close Custom Target' : 'Target Any Custom Company'}
+          <Search className="w-4 h-4 text-cyan-400" />
+          {showUrlForm ? 'Close URL Auditor' : 'Audit Specific Business URL'}
         </button>
       </div>
 
-      {/* Custom Target Builder Modal/Form */}
-      {showCustomForm && (
-        <form onSubmit={handleAddCustomTarget} className="bg-slate-950 p-5 rounded-xl border border-red-500/30 mb-6 space-y-4">
+      {/* Automated Discovery Bar */}
+      <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 mb-6 flex flex-col md:flex-row items-stretch md:items-center gap-3">
+        <div className="flex-1">
+          <label className="text-[11px] font-mono text-slate-400 block mb-1">
+            AUTOMATED DISCOVERY TARGET (CITY + NICHE)
+          </label>
+          <select
+            value={selectedPresetId}
+            onChange={(e) => setSelectedPresetId(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-emerald-500"
+          >
+            {(presets.length > 0
+              ? presets
+              : [
+                  { id: 'lagos-food', label: 'Lagos · Restaurants, Bakeries & Food Brands', niche: '', region: '' },
+                  { id: 'lagos-beauty-health', label: 'Lagos · Salons, Spas & Clinics', niche: '', region: '' },
+                  { id: 'lagos-auto-schools', label: 'Lagos · Auto Dealerships, Repair & Schools', niche: '', region: '' },
+                  { id: 'abuja-smb', label: 'Abuja · Clinics, Hotels, Restaurants & Salons', niche: '', region: '' },
+                  { id: 'london-smb', label: 'London (UK) · Independent Salons, Clinics & Restaurants', niche: '', region: '' },
+                  { id: 'austin-smb', label: 'Austin (US) · Local Clinics, Auto & Hospitality', niche: '', region: '' },
+                ]
+            ).map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          onClick={handleRunScout}
+          disabled={isScouting}
+          className="inline-flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 text-slate-950 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-black transition cursor-pointer shadow-lg shadow-emerald-500/15 disabled:opacity-50 md:self-end"
+        >
+          <RefreshCw className={`w-4 h-4 ${isScouting ? 'animate-spin' : ''}`} />
+          {isScouting ? 'Scanning & Auditing Live Sites...' : 'Run Live Business Scout (4 Leads)'}
+        </button>
+      </div>
+
+      {/* Single Custom Business URL Auditor */}
+      {showUrlForm && (
+        <form
+          onSubmit={handleAuditCustomUrl}
+          className="bg-slate-950 p-5 rounded-xl border border-cyan-500/30 mb-6 space-y-3"
+        >
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
-              <Zap className="w-4 h-4 text-amber-400" />
-              Target a Specific Global Company for Architectural Audit
+              <Zap className="w-4 h-4 text-cyan-400" />
+              Audit Any Specific Business Website Live
             </h3>
-            <span className="text-xs text-slate-400">Autogenerates tailored diagnostic pitch &amp; CV match</span>
+            <span className="text-xs text-slate-400">
+              Checks real HTML/speed/booking gaps &amp; drafts a tailored human pitch
+            </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div>
-              <label className="text-xs text-slate-400 block mb-1">Company Name</label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="lg:col-span-2">
+              <label className="text-xs text-slate-400 block mb-1">Business Website URL *</label>
               <input
                 type="text"
-                placeholder="e.g. Paystack, Monzo, Vercel"
-                value={customCompany}
-                onChange={e => setCustomCompany(e.target.value)}
+                placeholder="https://examplebusiness.com"
+                value={customUrl}
+                onChange={(e) => setCustomUrl(e.target.value)}
                 required
-                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-red-500"
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-cyan-500"
               />
             </div>
             <div>
-              <label className="text-xs text-slate-400 block mb-1">Company Website Domain</label>
+              <label className="text-xs text-slate-400 block mb-1">Business Name (Optional)</label>
               <input
                 type="text"
-                placeholder="e.g. paystack.com"
-                value={customDomain}
-                onChange={e => setCustomDomain(e.target.value)}
-                required
-                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-red-500"
+                placeholder="e.g. Glow Studio Lagos"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-cyan-500"
               />
             </div>
             <div>
-              <label className="text-xs text-emerald-300 block mb-1 font-semibold">Verified Contact Email *</label>
-              <input
-                type="email"
-                placeholder="real-hiring-email@company.com"
-                value={customEmail}
-                onChange={e => setCustomEmail(e.target.value)}
-                required
-                className="w-full bg-slate-900 border border-emerald-700/70 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-400 font-mono"
-              />
-            </div>
-            <div>
-              <label className="text-xs text-slate-400 block mb-1">Sector Focus</label>
+              <label className="text-xs text-slate-400 block mb-1">Niche</label>
               <select
-                value={customSector}
-                onChange={e => setCustomSector(e.target.value as OutreachSector)}
-                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-red-500"
+                value={customNiche}
+                onChange={(e) => setCustomNiche(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
               >
-                <option value="FINTECH_PAYMENTS">FinTech (Webhooks &amp; Payments)</option>
-                <option value="QUANT_TRADING">Quant / Trading (Python + MT5)</option>
-                <option value="SATELLITE_INTELLIGENCE">Data / Async Python Pipelines</option>
-                <option value="HIGH_CONCURRENCY_SAAS">Full-Stack SaaS (Next.js + FastAPI)</option>
-                <option value="GEOSPATIAL_LOGISTICS">Geospatial / Realtime Apps</option>
+                <option value="Food & Hospitality">Food / Restaurant / Bakery</option>
+                <option value="Beauty & Healthcare">Salon / Spa / Clinic</option>
+                <option value="Automotive & Dealership">Auto Dealership / Repair</option>
+                <option value="Education & Schools">School / Academy</option>
+                <option value="E-Commerce & Retail">Skincare / Retail Store</option>
               </select>
             </div>
+            <div>
+              <label className="text-xs text-slate-400 block mb-1">Email Override (Optional)</label>
+              <input
+                type="email"
+                placeholder="Auto-extracted from site"
+                value={customEmail}
+                onChange={(e) => setCustomEmail(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white font-mono"
+              />
+            </div>
           </div>
 
-          <div>
-            <label className="text-xs text-slate-400 block mb-1">Specific Problem / Bottleneck Observed (Optional)</label>
+          <div className="flex items-center justify-between gap-2 pt-1">
             <input
               type="text"
-              placeholder="e.g. Database lock contention during checkout, or WebSocket dropped connections on news spikes"
-              value={customProblem}
-              onChange={e => setCustomProblem(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-red-500"
+              placeholder="Region (e.g. Lagos, Nigeria or London, UK)"
+              value={customRegion}
+              onChange={(e) => setCustomRegion(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 w-64"
             />
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowCustomForm(false)}
-              className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs hover:bg-slate-700 cursor-pointer"
-            >
-              Cancel
-            </button>
             <button
               type="submit"
-              className="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs cursor-pointer"
+              disabled={isScouting}
+              className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs cursor-pointer disabled:opacity-50"
             >
-              Generate Pitch &amp; Add Target
+              {isScouting ? 'Auditing...' : 'Audit Website & Draft Pitch'}
             </button>
           </div>
         </form>
       )}
 
-      {/* Sector Filter Tabs */}
-      <div className="flex flex-wrap gap-2 mb-6 border-b border-slate-800 pb-4">
-        <button
-          onClick={() => setSelectedSector('ALL')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            selectedSector === 'ALL'
-              ? 'bg-red-500 text-slate-950 font-bold'
-              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+      {scoutMessage && (
+        <div
+          className={`mb-5 p-3.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+            scoutMessage.success
+              ? 'bg-emerald-950/60 border-emerald-600/50 text-emerald-200'
+              : 'bg-rose-950/60 border-rose-600/50 text-rose-200'
           }`}
         >
-          All Sectors ({targets.length})
-        </button>
-        <button
-          onClick={() => setSelectedSector('FINTECH_PAYMENTS')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            selectedSector === 'FINTECH_PAYMENTS'
-              ? 'bg-amber-400 text-slate-950 font-bold'
-              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          💳 FinTech &amp; Escrow
-        </button>
-        <button
-          onClick={() => setSelectedSector('QUANT_TRADING')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            selectedSector === 'QUANT_TRADING'
-              ? 'bg-cyan-400 text-slate-950 font-bold'
-              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          📈 Quant &amp; Trading
-        </button>
-        <button
-          onClick={() => setSelectedSector('SATELLITE_INTELLIGENCE')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            selectedSector === 'SATELLITE_INTELLIGENCE'
-              ? 'bg-emerald-400 text-slate-950 font-bold'
-              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          🛰️ Satellite &amp; Earth Observation
-        </button>
-        <button
-          onClick={() => setSelectedSector('HIGH_CONCURRENCY_SAAS')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            selectedSector === 'HIGH_CONCURRENCY_SAAS'
-              ? 'bg-purple-400 text-slate-950 font-bold'
-              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          🎬 Media &amp; Cloud SaaS
-        </button>
-        <button
-          onClick={() => setSelectedSector('GEOSPATIAL_LOGISTICS')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            selectedSector === 'GEOSPATIAL_LOGISTICS'
-              ? 'bg-blue-400 text-slate-950 font-bold'
-              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          📍 Geospatial Logistics
-        </button>
+          {scoutMessage.success ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+          )}
+          <span>{scoutMessage.text}</span>
+        </div>
+      )}
+
+      {/* Queue Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5 border-b border-slate-800 pb-3">
+        <div className="flex gap-2">
+          <button
+            onClick={() => setStatusFilter('DRAFT')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              statusFilter === 'DRAFT'
+                ? 'bg-emerald-400 text-slate-950'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            Ready to Review &amp; Send ({draftCount})
+          </button>
+          <button
+            onClick={() => setStatusFilter('SENT')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              statusFilter === 'SENT'
+                ? 'bg-cyan-400 text-slate-950'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            Sent &amp; Locked ({sentCount})
+          </button>
+          <button
+            onClick={() => setStatusFilter('ALL')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              statusFilter === 'ALL'
+                ? 'bg-white text-slate-950'
+                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            All Active ({draftCount + sentCount})
+          </button>
+        </div>
+
+        <span className="text-[11px] font-mono text-slate-400">
+          3-Day Assisted Mode: Click &ldquo;Open in Gmail&rdquo; to send from your real inbox in 1 click, then click &ldquo;Mark Sent&rdquo;.
+        </span>
       </div>
 
-      {/* Target Problem-Solver Grid */}
-      {filteredTargets.length === 0 && (
-        <div className="bg-slate-950/70 border border-emerald-800/50 rounded-xl p-6 text-center space-y-2 mb-4">
-          <div className="text-sm font-bold text-emerald-300">
-            Anti-Bounce Shield Active: Placeholder Outreach Domains Removed
+      {/* Empty State */}
+      {!isLoading && visibleLeads.length === 0 && (
+        <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-8 text-center space-y-2">
+          <div className="text-sm font-bold text-white">
+            {statusFilter === 'DRAFT'
+              ? 'No pending business drafts yet — click "Run Live Business Scout" above.'
+              : 'No leads in this view yet.'}
           </div>
-          <p className="text-xs text-slate-400 max-w-xl mx-auto">
-            Fake placeholder domains were removed so the engine never triggers &ldquo;Address not found&rdquo; bounce-backs on your Gmail. Add a real company with a verified email address above — every address is DNS MX-checked before sending.
+          <p className="text-xs text-slate-400 max-w-lg mx-auto">
+            The Cloudflare Cron Trigger also runs automatically 3x/day (09:00, 13:00, 17:00 WAT) to discover new businesses, audit their live sites, and queue personalized drafts here in Cloudflare D1.
           </p>
         </div>
       )}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {filteredTargets.map(target => {
-          const pitch = generateDiagnosticPitch(target);
-          const isExpanded = expandedTargetId === target.id;
-          const isSending = isSendingId === target.id;
-          const targetFeedback = feedback?.id === target.id ? feedback : null;
+
+      {/* Lead Cards */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+        {visibleLeads.map((lead) => {
+          const edit = edits[lead.id] || {
+            email: lead.contactEmail,
+            subject: lead.pitchSubject,
+            body: lead.pitchBody,
+          };
+          const busy = busyLeadId === lead.id;
+          const fb = cardFeedback[lead.id];
+          const gmailUrl = buildGmailComposeUrl(edit.email, edit.subject, edit.body);
 
           return (
             <div
-              key={target.id}
-              className="bg-slate-950 border border-slate-800 hover:border-slate-700 rounded-xl p-5 shadow-md flex flex-col justify-between transition"
+              key={lead.id}
+              className="bg-slate-950 border border-slate-800 hover:border-slate-700 rounded-xl p-5 flex flex-col justify-between gap-4 shadow-md"
             >
-              <div>
-                <div className="flex items-start justify-between gap-3 mb-2">
+              <div className="space-y-3">
+                {/* Top Row */}
+                <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="flex items-center gap-2 mb-1">
-                      {getSectorBadge(target.sector)}
-                      <span className="text-[11px] font-mono text-cyan-400">
-                        Target Desk: {target.contactEmail}
+                    <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+                        {lead.niche} · {lead.region}
                       </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                          lead.pitchSource === 'WORKERS_AI'
+                            ? 'bg-purple-500/10 text-purple-300 border-purple-500/30'
+                            : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {lead.pitchSource === 'WORKERS_AI' ? 'Workers AI Humanized' : 'Grounded Draft'}
+                      </span>
+                      {lead.mxVerified && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1">
+                          <ShieldCheck className="w-3 h-3" /> MX Verified
+                        </span>
+                      )}
                     </div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Building2 className="w-4 h-4 text-slate-400" />
-                      {target.company}
+
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <Building2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                      <span>{lead.businessName}</span>
                     </h3>
+                    <a
+                      href={lead.websiteUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs font-mono text-cyan-400 hover:underline inline-flex items-center gap-1 mt-0.5"
+                    >
+                      {lead.websiteUrl}
+                      <ExternalLink className="w-3 h-3" />
+                      {lead.responseTimeMs ? (
+                        <span className="text-slate-500 ml-1">({lead.responseTimeMs}ms)</span>
+                      ) : null}
+                    </a>
                   </div>
 
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-900 text-amber-300 border border-slate-700 whitespace-nowrap">
-                    CV: {target.recommendedCV === 'Quant' ? 'Quant CV' : 'Systems Architect CV'}
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-black uppercase ${
+                      lead.status === 'SENT'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : lead.status === 'FAILED'
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                        : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    }`}
+                  >
+                    {lead.status}
                   </span>
                 </div>
 
-                {/* The Diagnosed Vulnerability */}
-                <div className="bg-red-950/30 border border-red-900/40 rounded-lg p-3 my-3 text-xs space-y-1.5">
-                  <div className="font-bold text-red-400 flex items-center gap-1.5">
-                    <ShieldAlert className="w-3.5 h-3.5 text-red-400 flex-shrink-0" />
-                    <span>Diagnosed Vulnerability: {target.urgencyHook}</span>
+                {/* Real Verified Website Gaps */}
+                <div className="bg-amber-950/25 border border-amber-800/40 rounded-lg p-3 space-y-1.5">
+                  <div className="text-[11px] font-bold text-amber-300 uppercase tracking-wide">
+                    Verified Live Website Gap(s) Found:
                   </div>
-                  <p className="text-slate-300 leading-relaxed text-[11px]">
-                    {target.diagnosedProblem}
-                  </p>
-                  <p className="text-red-300/90 text-[11px] italic font-sans pt-1 border-t border-red-900/40">
-                    ⚠️ <strong>Consequence of Delay:</strong> {target.consequenceOfDelay}
-                  </p>
+                  {lead.gaps.slice(0, 3).map((g, idx) => (
+                    <div key={idx} className="text-xs text-slate-200 leading-snug">
+                      <span className="font-bold text-amber-200">• {g.label}:</span>{' '}
+                      <span className="text-slate-300">{g.evidence}</span>
+                    </div>
+                  ))}
+                  <div className="text-[11px] text-emerald-300 pt-1 border-t border-amber-900/40">
+                    Matched Demo: <strong>{lead.matchedRepoName}</strong>
+                  </div>
                 </div>
 
-                {/* Olumide's Shipped Fix */}
-                <div className="bg-emerald-950/20 border border-emerald-900/40 rounded-lg p-3 mb-3 text-xs space-y-1">
-                  <div className="font-bold text-emerald-400 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
-                    <span>Olumide's Production Solution: {target.candidateFlagshipUsed}</span>
+                {/* Editable Recipient, Subject & Human Pitch */}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-mono text-slate-400 block mb-0.5">
+                        VERIFIED CONTACT EMAIL
+                      </label>
+                      <input
+                        type="email"
+                        value={edit.email}
+                        onChange={(e) =>
+                          setEdits((p) => ({
+                            ...p,
+                            [lead.id]: { ...edit, email: e.target.value },
+                          }))
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-emerald-300"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-mono text-slate-400 block mb-0.5">
+                        SUBJECT LINE
+                      </label>
+                      <input
+                        type="text"
+                        value={edit.subject}
+                        onChange={(e) =>
+                          setEdits((p) => ({
+                            ...p,
+                            [lead.id]: { ...edit, subject: e.target.value },
+                          }))
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
                   </div>
-                  <p className="text-slate-300 text-[11px] leading-relaxed">
-                    {target.solvedBySystem}
-                  </p>
-                </div>
 
-                {/* Expanded Pitch Preview */}
-                {isExpanded && (
-                  <div className="bg-slate-900 p-4 rounded-lg border border-slate-800 text-xs space-y-2 mb-3 animate-in fade-in">
-                    <div className="flex items-center justify-between text-slate-400 font-bold text-[11px]">
-                      <span>Full Authoritative Diagnostic Pitch:</span>
+                  <div>
+                    <div className="flex items-center justify-between mb-0.5">
+                      <label className="text-[10px] font-mono text-slate-400">
+                        PERSONALIZED PITCH (EDITABLE)
+                      </label>
                       <button
-                        onClick={() => copyPitchText(pitch.fullBody, target.id)}
-                        className="text-cyan-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                        type="button"
+                        onClick={() => copyText(edit.body, lead.id)}
+                        className="text-[11px] text-cyan-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
                       >
-                        {copiedPitchId === target.id ? (
+                        {copiedId === lead.id ? (
                           <>
-                            <Check className="w-3 h-3 text-emerald-400" />
-                            <span>Copied!</span>
+                            <Check className="w-3 h-3 text-emerald-400" /> Copied
                           </>
                         ) : (
                           <>
-                            <Copy className="w-3 h-3" />
-                            <span>Copy Text</span>
+                            <Copy className="w-3 h-3" /> Copy Body
                           </>
                         )}
                       </button>
                     </div>
-                    <pre className="whitespace-pre-wrap font-sans text-slate-300 text-[11.5px] max-h-60 overflow-y-auto leading-relaxed bg-slate-950 p-3 rounded border border-slate-800">
-                      {pitch.fullBody}
-                    </pre>
+                    <textarea
+                      rows={6}
+                      value={edit.body}
+                      onChange={(e) =>
+                        setEdits((p) => ({
+                          ...p,
+                          [lead.id]: { ...edit, body: e.target.value },
+                        }))
+                      }
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2.5 text-xs text-slate-200 leading-relaxed focus:outline-none focus:border-emerald-500"
+                    />
                   </div>
-                )}
+                </div>
               </div>
 
-              {/* Action Buttons & Feedback */}
-              <div className="pt-2 border-t border-slate-800/80">
-                {targetFeedback && (
-                  <div className={`text-xs p-2.5 rounded-lg mb-2 font-semibold flex items-center gap-1.5 ${
-                    targetFeedback.success
-                      ? 'bg-emerald-950/80 border border-emerald-500/40 text-emerald-300'
-                      : 'bg-rose-950/80 border border-rose-500/40 text-rose-300'
-                  }`}>
-                    <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" />
-                    <span>{targetFeedback.message}</span>
+              {/* Footer Actions */}
+              <div className="space-y-2 pt-2 border-t border-slate-800">
+                {fb && (
+                  <div
+                    className={`text-xs p-2 rounded-lg font-medium ${
+                      fb.success
+                        ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/50'
+                        : 'bg-rose-950/70 text-rose-300 border border-rose-700/50'
+                    }`}
+                  >
+                    {fb.text}
                   </div>
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    onClick={() => setExpandedTargetId(isExpanded ? null : target.id)}
-                    className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 font-semibold cursor-pointer"
-                  >
-                    {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                    {isExpanded ? 'Collapse Pitch' : 'Inspect Full Pitch'}
-                  </button>
-
-                  <div className="flex items-center gap-2">
-                    <a
-                      href={pitch.mailtoUrl}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition cursor-pointer"
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => runLeadAction(lead, 'UPDATE_DRAFT')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
                     >
-                      <Mail className="w-3.5 h-3.5 text-cyan-400" />
-                      Open in Email App
+                      <Save className="w-3.5 h-3.5" /> Save
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => runLeadAction(lead, 'DISMISS')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 text-xs font-semibold cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Dismiss
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={gmailUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 text-slate-950 text-xs font-black transition cursor-pointer"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      Open in Gmail
                     </a>
 
-                    <button
-                      onClick={() => handleDispatch(target)}
-                      disabled={isSending}
-                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-gradient-to-r from-red-500 to-amber-500 hover:from-red-400 hover:to-amber-400 text-slate-950 text-xs font-black transition cursor-pointer shadow-md disabled:opacity-50"
-                    >
-                      <Send className={`w-3.5 h-3.5 ${isSending ? 'animate-spin' : ''}`} />
-                      {isSending ? 'Dispatching...' : 'Dispatch Diagnostic Pitch (CV Attached)'}
-                    </button>
+                    {lead.status !== 'SENT' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => runLeadAction(lead, 'MARK_SENT')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/60 text-xs font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Mark Sent
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => runLeadAction(lead, 'SEND')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-700/50 text-xs font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          {busy ? 'Sending...' : 'API Send'}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>

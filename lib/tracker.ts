@@ -1,6 +1,15 @@
 import fs from 'fs';
 import path from 'path';
 import { ApplicationRecord, EngineLogEvent, StorageHealth } from '@/types/job';
+import {
+  getD1,
+  d1FetchApplications,
+  d1InsertApplication,
+  d1AcquireAtomicSendLock,
+  d1FinalizeAtomicSendLock,
+  d1FetchLogs,
+  d1InsertLog,
+} from './d1-client';
 
 // On Vercel serverless, filesystem is read-only except /tmp (which resets on cold starts!)
 const IS_VERCEL = Boolean(process.env.VERCEL);
@@ -99,35 +108,35 @@ function getSupabaseConfig(): { url: string; key: string } | null {
   return { url, key };
 }
 
-export function isSupabaseConfigured(): boolean {
-  return getSupabaseConfig() !== null;
-}
-
 /**
  * Reports the real persistence status so the dashboard never hides ephemeral storage risks.
  */
 export function getStorageHealth(): StorageHealth {
+  if (getD1()) {
+    return {
+      backend: 'CLOUDFLARE_D1',
+      isPersistent: true,
+    };
+  }
   if (getSupabaseConfig()) {
     return {
       backend: 'SUPABASE',
       isPersistent: true,
     };
   }
-  const hasGmailImap = Boolean(process.env.GMAIL_APP_PASSWORD);
   if (IS_VERCEL) {
     return {
       backend: 'EPHEMERAL_TMP',
-      isPersistent: hasGmailImap,
-      warning: hasGmailImap
-        ? 'Supabase is not configured on Vercel. Fail-Closed Gmail Sent-Mail IMAP Guard is protecting against duplicate sends (if IMAP cannot verify, sending is hard-blocked). Add SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for database-level locks.'
-        : 'FAIL-CLOSED: Neither Supabase nor Gmail IMAP is configured on Vercel. Outbound external emails are HARD-BLOCKED until persistent deduplication is connected.',
+      isPersistent: false,
+      warning:
+        'No Cloudflare D1 or Supabase database configured. Serverless /tmp resets on cold starts.',
     };
   }
   return {
     backend: 'LOCAL_FILE',
     isPersistent: true,
     warning:
-      'Running in local persistent JSON mode (data/outbox.json) + Gmail Sent IMAP Guard. Add SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY before deploying to cloud/Vercel.',
+      'Running in local JSON mode (data/outbox.json). On Cloudflare Workers this automatically switches to D1 (remote-job-hunter-db).',
   };
 }
 
@@ -536,7 +545,11 @@ export async function appendEngineLog(
 
   memoryLogs = [fullEvent, ...memoryLogs].slice(0, 200);
   writeDiskSafe(LOGS_FILE, memoryLogs);
-  await persistLogToSupabase(fullEvent);
+  if (getD1()) {
+    await d1InsertLog(fullEvent);
+  } else {
+    await persistLogToSupabase(fullEvent);
+  }
 
   return fullEvent;
 }
@@ -560,11 +573,27 @@ export async function syncPersistentHistory(
   const now = Date.now();
   const shouldFetchRemote = forceRemote || now - lastSyncTimestamp > 10000;
 
-  let supabaseRecords: ApplicationRecord[] = [];
-  if (shouldFetchRemote && getSupabaseConfig()) {
+  let remoteRecords: ApplicationRecord[] = [];
+  if (shouldFetchRemote && getD1()) {
+    lastSyncTimestamp = now;
+    const [apps, logs] = await Promise.all([d1FetchApplications(), d1FetchLogs()]);
+    remoteRecords = apps;
+    if (logs.length > 0) {
+      const seenLogIds = new Set<string>();
+      const mergedLogs: EngineLogEvent[] = [];
+      for (const l of [...logs, ...memoryLogs]) {
+        if (!seenLogIds.has(l.id)) {
+          seenLogIds.add(l.id);
+          mergedLogs.push(l);
+        }
+      }
+      memoryLogs = mergedLogs.slice(0, 200);
+      writeDiskSafe(LOGS_FILE, memoryLogs);
+    }
+  } else if (shouldFetchRemote && getSupabaseConfig()) {
     lastSyncTimestamp = now;
     const [apps, logs] = await Promise.all([fetchSupabaseHistory(), fetchSupabaseLogs()]);
-    supabaseRecords = apps;
+    remoteRecords = apps;
     if (logs.length > 0) {
       const seenLogIds = new Set<string>();
       const mergedLogs: EngineLogEvent[] = [];
@@ -579,9 +608,9 @@ export async function syncPersistentHistory(
     }
   }
 
-  // Merge: Supabase > Disk/Memory > Client cache (never drop FAILED logs or real SENT records)
+  // Merge: Cloudflare D1 / Supabase > Disk/Memory > Client cache
   const allCandidates = [
-    ...supabaseRecords,
+    ...remoteRecords,
     ...memoryOutbox,
     ...(Array.isArray(clientHistory) ? clientHistory : []),
   ];
@@ -633,86 +662,6 @@ export function getApplicationHistory(clientHistory?: ApplicationRecord[]): Appl
 }
 
 /**
- * Atomic pre-send reservation lock in Supabase Postgres (if configured).
- * Inserts a LOCKED_SENDING row BEFORE SMTP is ever called so concurrent requests
- * or cold-start serverless containers cannot double-send.
- */
-export async function acquireAtomicSendLock(record: ApplicationRecord): Promise<{
-  supabaseConfigured: boolean;
-  acquired: boolean;
-  duplicateBlocked?: boolean;
-  error?: string;
-}> {
-  const cfg = getSupabaseConfig();
-  if (!cfg) {
-    return { supabaseConfigured: false, acquired: false };
-  }
-
-  const lockRecord: ApplicationRecord = {
-    ...record,
-    status: 'LOCKED_SENDING',
-    canonicalJobUrl: record.canonicalJobUrl || canonicalizeJobUrl(record.applyUrl),
-  };
-
-  const res = await persistRecordToSupabase(lockRecord);
-  if (res.ok) {
-    return { supabaseConfigured: true, acquired: true };
-  }
-  if (res.duplicateBlocked) {
-    return {
-      supabaseConfigured: true,
-      acquired: false,
-      duplicateBlocked: true,
-      error: res.error || 'Duplicate blocked by Supabase UNIQUE lock',
-    };
-  }
-  return {
-    supabaseConfigured: true,
-    acquired: false,
-    error: res.error || 'Supabase unreachable — failing closed to prevent duplicate sends',
-  };
-}
-
-/**
- * Updates a previously reserved LOCKED_SENDING row in Supabase to its final status (SENT or FAILED).
- */
-export async function finalizeAtomicSendLock(
-  id: string,
-  finalRecord: ApplicationRecord
-): Promise<void> {
-  const cfg = getSupabaseConfig();
-  if (!cfg) return;
-
-  try {
-    await fetch(
-      `${cfg.url}/rest/v1/applications?id=eq.${encodeURIComponent(id)}&user_id=eq.${encodeURIComponent(DEFAULT_USER_ID)}`,
-      {
-        method: 'PATCH',
-        headers: {
-          apikey: cfg.key,
-          Authorization: `Bearer ${cfg.key}`,
-          'Content-Type': 'application/json',
-          Prefer: 'return=minimal',
-        },
-        body: JSON.stringify({
-          status: finalRecord.status,
-          message_id: finalRecord.messageId || null,
-          actual_delivered_to: finalRecord.actualDeliveredTo || null,
-          delivery_mode: finalRecord.deliveryMode || null,
-          error_message: finalRecord.errorMessage || null,
-          mx_verified: Boolean(finalRecord.mxVerified),
-          payload: finalRecord,
-          sent_at: finalRecord.sentAt || new Date().toISOString(),
-        }),
-        signal: AbortSignal.timeout(4500),
-      }
-    );
-  } catch (err) {
-    console.warn('[TRACKER] Could not finalize Supabase lock row:', err);
-  }
-}
-
-/**
  * Awaits persistence to Supabase (when configured) and writes to local disk.
  * Always use this in async API routes so serverless functions finish writing before responding.
  */
@@ -726,9 +675,25 @@ export async function recordApplicationAsync(
     canonicalJobUrl: record.canonicalJobUrl || canonicalizeJobUrl(record.applyUrl),
   };
 
-  const supabaseResult = await persistRecordToSupabase(normalizedRecord);
-  if (supabaseResult.duplicateBlocked) {
-    return { saved: false, duplicateBlocked: true };
+  if (getD1()) {
+    const canonical = normalizedRecord.canonicalJobUrl || '';
+    const corporateDomain =
+      extractDomain(normalizedRecord.recipientEmail) || extractDomain(normalizedRecord.applyUrl) || '';
+    const d1Result = await d1InsertApplication(
+      normalizedRecord,
+      normalizeCompany(normalizedRecord.company),
+      normalizeTitle(normalizedRecord.jobTitle),
+      canonical,
+      corporateDomain
+    );
+    if (d1Result.duplicateBlocked) {
+      return { saved: false, duplicateBlocked: true };
+    }
+  } else {
+    const supabaseResult = await persistRecordToSupabase(normalizedRecord);
+    if (supabaseResult.duplicateBlocked) {
+      return { saved: false, duplicateBlocked: true };
+    }
   }
 
   const filtered = memoryOutbox.filter((r) => r.id !== normalizedRecord.id);
@@ -737,6 +702,114 @@ export async function recordApplicationAsync(
   writeDiskSafe(OUTBOX_FILE, memoryOutbox);
 
   return { saved: true };
+}
+
+export function isPersistentDbConfigured(): boolean {
+  return Boolean(getD1()) || Boolean(getSupabaseConfig());
+}
+
+/**
+ * Atomic pre-send reservation lock (Cloudflare D1 FIRST, then Supabase Postgres).
+ * Reserves a `LOCKED_SENDING` row BEFORE SMTP/Resend is ever called so concurrent runs
+ * or cold-start serverless isolates cannot double-send.
+ */
+export async function acquireAtomicSendLock(record: ApplicationRecord): Promise<{
+  backend: 'CLOUDFLARE_D1' | 'SUPABASE' | 'NONE';
+  acquired: boolean;
+  duplicateBlocked?: boolean;
+  suppressed?: boolean;
+  error?: string;
+}> {
+  const canonical = record.canonicalJobUrl || canonicalizeJobUrl(record.applyUrl);
+  const corporateDomain = extractDomain(record.recipientEmail) || extractDomain(record.applyUrl) || '';
+  const normCompany = normalizeCompany(record.company);
+  const normTitle = normalizeTitle(record.jobTitle);
+
+  if (getD1()) {
+    const res = await d1AcquireAtomicSendLock(record, normCompany, normTitle, canonical, corporateDomain);
+    return {
+      backend: 'CLOUDFLARE_D1',
+      acquired: res.acquired,
+      duplicateBlocked: res.duplicateBlocked,
+      suppressed: res.suppressed,
+      error: res.error,
+    };
+  }
+
+  const cfg = getSupabaseConfig();
+  if (cfg) {
+    const lockRecord: ApplicationRecord = {
+      ...record,
+      status: 'LOCKED_SENDING',
+      canonicalJobUrl: canonical,
+    };
+    const res = await persistRecordToSupabase(lockRecord);
+    if (res.ok) return { backend: 'SUPABASE', acquired: true };
+    if (res.duplicateBlocked) {
+      return {
+        backend: 'SUPABASE',
+        acquired: false,
+        duplicateBlocked: true,
+        error: res.error || 'Duplicate blocked by Supabase UNIQUE lock',
+      };
+    }
+    return {
+      backend: 'SUPABASE',
+      acquired: false,
+      error: res.error || 'Supabase unreachable — failing closed to prevent duplicate send',
+    };
+  }
+
+  return { backend: 'NONE', acquired: false };
+}
+
+export async function finalizeAtomicSendLock(
+  id: string,
+  finalRecord: ApplicationRecord
+): Promise<void> {
+  if (getD1()) {
+    await d1FinalizeAtomicSendLock(id, finalRecord);
+  } else {
+    const cfg = getSupabaseConfig();
+    if (cfg) {
+      try {
+        await fetch(
+          `${cfg.url}/rest/v1/applications?id=eq.${encodeURIComponent(id)}&user_id=eq.${encodeURIComponent(DEFAULT_USER_ID)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              apikey: cfg.key,
+              Authorization: `Bearer ${cfg.key}`,
+              'Content-Type': 'application/json',
+              Prefer: 'return=minimal',
+            },
+            body: JSON.stringify({
+              status: finalRecord.status,
+              message_id: finalRecord.messageId || null,
+              actual_delivered_to: finalRecord.actualDeliveredTo || null,
+              delivery_mode: finalRecord.deliveryMode || null,
+              error_message: finalRecord.errorMessage || null,
+              mx_verified: Boolean(finalRecord.mxVerified),
+              payload: finalRecord,
+              sent_at: finalRecord.sentAt || new Date().toISOString(),
+            }),
+            signal: AbortSignal.timeout(4500),
+          }
+        );
+      } catch (err) {
+        console.warn('[TRACKER] Could not finalize Supabase lock row:', err);
+      }
+    }
+  }
+
+  // Update in-memory outbox immediately so same-isolate follow-up checks see final state
+  const normalizedRecord: ApplicationRecord = {
+    ...finalRecord,
+    canonicalJobUrl: finalRecord.canonicalJobUrl || canonicalizeJobUrl(finalRecord.applyUrl),
+  };
+  memoryOutbox = [normalizedRecord, ...memoryOutbox.filter((r) => r.id !== normalizedRecord.id)].slice(0, 500);
+  rebuildLookupSets();
+  writeDiskSafe(OUTBOX_FILE, memoryOutbox);
 }
 
 export function recordApplication(record: ApplicationRecord): void {

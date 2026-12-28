@@ -21,7 +21,6 @@ import { getQuotaStatus } from '@/lib/quota-tracker';
 
 export const dynamic = 'force-dynamic';
 
-// NEVER trigger outbound emails on GET requests (prevents uptime monitors, crawlers, or accidental URL opens from spamming companies)
 export async function GET() {
   return NextResponse.json(
     {
@@ -36,6 +35,9 @@ export async function POST(req: NextRequest) {
   return handleAutoApply(req);
 }
 
+/**
+ * Selects unique companies & domains that have not yet been applied to or reminded about.
+ */
 function selectDiverseUniqueCompanies(
   jobs: RemoteJob[],
   limit: number,
@@ -48,10 +50,6 @@ function selectDiverseUniqueCompanies(
   const sorted = [...jobs].sort((a, b) => b.matchScore - a.matchScore);
 
   for (const job of sorted) {
-    if (checkSuppression({ company: job.company, recipientEmail: job.instructions?.recipientEmail, jobUrl: job.applyUrl || job.url }).suppressed) {
-      continue;
-    }
-
     const cNorm = normalizeCompany(job.company);
     const domain = extractDomain(job.instructions?.recipientEmail) || extractDomain(job.url);
 
@@ -74,10 +72,12 @@ function selectDiverseUniqueCompanies(
 async function handleAutoApply(req: NextRequest) {
   try {
     let body: Record<string, unknown> = {};
-    try {
-      body = (await req.json()) as Record<string, unknown>;
-    } catch {
-      body = {};
+    if (req.method === 'POST') {
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        body = {};
+      }
     }
 
     const isTest = req.nextUrl.searchParams.get('test') === 'true' || body?.test === true;
@@ -100,27 +100,27 @@ async function handleAutoApply(req: NextRequest) {
     const mergedHistory = await syncPersistentHistory(clientHistory, true);
     const storageHealth = getStorageHealth();
 
+    if (!storageHealth.isPersistent && storageHealth.warning) {
+      await appendEngineLog({
+        level: 'WARN',
+        category: 'STORAGE',
+        message: 'Running on ephemeral storage',
+        detail: storageHealth.warning,
+      });
+    }
+
     // 2. Fetch live remote jobs
     const scan = await fetchRemoteJobs();
 
-    // 3. Separate jobs strictly into directEmailJobs vs formOnlyJobs (filtering out DNC & duplicates)
+    // 3. Separate jobs strictly into:
+    //    - directEmailJobs (explicit recruiter email in listing — NEVER guessed!)
+    //    - formOnlyJobs (external web form like Greenhouse/Lever/Workday — routed to Form Reminders!)
     const directEmailJobs: RemoteJob[] = [];
     const formOnlyJobs: RemoteJob[] = [];
     let skippedDuplicates = 0;
-    let skippedSuppressed = 0;
 
     for (const job of scan.matchedJobs) {
       if (job.safety && job.safety.riskLevel === 'SUSPICIOUS_SCAM') {
-        continue;
-      }
-
-      const sup = checkSuppression({
-        company: job.company,
-        recipientEmail: job.instructions?.recipientEmail,
-        jobUrl: job.applyUrl || job.url,
-      });
-      if (sup.suppressed) {
-        skippedSuppressed++;
         continue;
       }
 
@@ -138,14 +138,6 @@ async function handleAutoApply(req: NextRequest) {
       }
     }
 
-    if (skippedSuppressed > 0) {
-      await appendEngineLog({
-        level: 'WARN',
-        category: 'DEDUP',
-        message: `Blocked ${skippedSuppressed} permanently suppressed Do-Not-Contact target(s) (including Osean Labs K.K.).`,
-      });
-    }
-
     if (skippedDuplicates > 0) {
       await appendEngineLog({
         level: 'INFO',
@@ -154,7 +146,7 @@ async function handleAutoApply(req: NextRequest) {
       });
     }
 
-    // TEST MODE: Send 1 verified test email strictly to candidate's own inbox
+    // TEST MODE: Send 1 verified test email to candidate's own inbox
     if (isTest) {
       const topJob = directEmailJobs[0] || formOnlyJobs[0] || scan.matchedJobs[0];
       if (!topJob) {
@@ -168,7 +160,7 @@ async function handleAutoApply(req: NextRequest) {
       const dispatch = await sendApplicationOnBehalf(topJob, pkg, testRecipient);
 
       const record: ApplicationRecord = {
-        id: dispatch.lockRecordId || `test-app-${Date.now()}`,
+        id: `test-app-${Date.now()}`,
         type: 'JOB_APP',
         messageId: dispatch.messageId,
         jobId: topJob.id,
@@ -190,9 +182,7 @@ async function handleAutoApply(req: NextRequest) {
         complianceNotes: dispatch.instructionsApplied,
       };
 
-      if (!dispatch.supabaseLocked) {
-        await recordApplicationAsync(record);
-      }
+      await recordApplicationAsync(record);
       await appendEngineLog({
         level: dispatch.success ? 'SUCCESS' : 'ERROR',
         category: 'DISPATCH',
@@ -224,7 +214,7 @@ async function handleAutoApply(req: NextRequest) {
       }, { status: dispatch.success ? 200 : 502 });
     }
 
-    // 4. Runner 1: Verified Direct-Email Job Applications (MX + Gmail Sent IMAP + Supabase Fail-Closed)
+    // 4. Runner 1: Verified Direct-Email Job Applications (MX-checked, NEVER guessed!)
     const quota = getQuotaStatus();
     const dispatchedRecords: ApplicationRecord[] = [];
     const failedRecords: ApplicationRecord[] = [];
@@ -235,6 +225,9 @@ async function handleAutoApply(req: NextRequest) {
       const targetsToApply = selectDiverseUniqueCompanies(directEmailJobs, safeJobLimit, mergedHistory);
 
       for (const job of targetsToApply) {
+        if (checkSuppression({ company: job.company, recipientEmail: job.instructions?.recipientEmail, jobUrl: job.applyUrl || job.url }).suppressed) {
+          continue;
+        }
         const pkg = generateApplicationPackage(job);
         const dispatch = await sendApplicationOnBehalf(job, pkg, undefined, 'JOB_APP');
 
@@ -275,8 +268,18 @@ async function handleAutoApply(req: NextRequest) {
           complianceNotes: dispatch.instructionsApplied,
         };
 
-        if (!dispatch.supabaseLocked) {
-          await recordApplicationAsync(record);
+        if (!dispatch.lockedInDb) {
+          const persistRes = await recordApplicationAsync(record);
+          if (persistRes.duplicateBlocked) {
+            await appendEngineLog({
+              level: 'WARN',
+              category: 'DEDUP',
+              company: job.company,
+              jobTitle: job.title,
+              message: 'Duplicate blocked by database UNIQUE constraint',
+            });
+            continue;
+          }
         }
 
         if (dispatch.success) {
@@ -288,30 +291,25 @@ async function handleAutoApply(req: NextRequest) {
             company: job.company,
             jobTitle: job.title,
             target: dispatch.recipient,
-            message: `Email verified (MX + Sent-Mail Guard ok) and sent to ${dispatch.recipient}`,
+            message: `Email verified (MX ok) and sent to ${dispatch.recipient}`,
             detail: dispatch.note,
           });
         } else {
           failedRecords.push(record);
-          dispatchNotes.push(`[BLOCKED / FAILED] ${job.company} -> ${dispatch.error || 'Delivery failed'}`);
+          dispatchNotes.push(`[FAILED / BLOCKED] ${job.company} -> ${dispatch.error || 'Delivery failed'}`);
           await appendEngineLog({
             level: 'ERROR',
-            category: dispatch.deliveryMode === 'BLOCKED_NO_PERSISTENT_DEDUP' ? 'STORAGE' : dispatch.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
+            category: dispatch.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
             company: job.company,
             jobTitle: job.title,
             target: dispatch.recipient || job.applyUrl,
-            message:
-              dispatch.deliveryMode === 'BLOCKED_NO_PERSISTENT_DEDUP'
-                ? 'FAIL-CLOSED: Blocked external send (no verified persistent dedup)'
-                : dispatch.mxVerified
-                ? 'Email delivery failed'
-                : 'Blocked invalid/unroutable email before sending',
+            message: dispatch.mxVerified ? 'Email delivery failed' : 'Blocked invalid/unroutable email before sending',
             detail: dispatch.error || dispatch.note,
           });
         }
       }
     } else if (directEmailJobs.length === 0) {
-      dispatchNotes.push('[DIRECT EMAILS] 0 unapplied listings had an explicit recruiter email.');
+      dispatchNotes.push('[DIRECT EMAILS] 0 unapplied listings had an explicit recruiter email (guessing disabled to prevent bounce-backs).');
     } else {
       dispatchNotes.push(`[QUOTA SHIELD] Daily job quota reached (${quota.jobAppCount}/${quota.jobAppBudget}).`);
     }
@@ -384,12 +382,11 @@ async function handleAutoApply(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      mode: 'FAIL_CLOSED_VERIFIED_CYCLE',
+      mode: 'VERIFIED_DUAL_ROUTE_CYCLE',
       scannedTotal: scan.totalScanned,
       eligibleDirectEmail: directEmailJobs.length,
       eligibleFormOnly: formOnlyJobs.length,
       skippedDuplicates,
-      skippedSuppressed,
       jobAppsDispatched: dispatchedRecords.length,
       failedCount: failedRecords.length,
       formRemindersCreated: formReminderRecords.length,
@@ -404,7 +401,7 @@ async function handleAutoApply(req: NextRequest) {
       storageHealth,
       outboxCount: allRecords.length,
       notes: dispatchNotes,
-      message: `Sweep complete: ${dispatchedRecords.length} verified email(s) sent, ${formReminderRecords.length} Form Reminder(s) prepared, ${failedRecords.length} blocked/failed, ${skippedDuplicates} duplicate(s) skipped, ${skippedSuppressed} DNC suppressed.`,
+      message: `Sweep complete: ${dispatchedRecords.length} verified email(s) sent, ${formReminderRecords.length} Form Reminder(s) prepared, ${failedRecords.length} blocked/failed, ${skippedDuplicates} duplicate(s) skipped.`,
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : 'Autonomous apply cycle failed';

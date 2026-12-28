@@ -29,7 +29,6 @@ export async function POST(req: NextRequest) {
 
     const targetEmail = (overrideRecipient || job.instructions?.recipientEmail || '').trim().toLowerCase();
 
-    // Permanent Do-Not-Contact check
     const sup = checkSuppression({ company: job.company, recipientEmail: targetEmail, jobUrl: job.applyUrl || job.url });
     if (sup.suppressed) {
       await appendEngineLog({
@@ -38,7 +37,7 @@ export async function POST(req: NextRequest) {
         company: job.company,
         jobTitle: job.title,
         target: targetEmail || job.applyUrl,
-        message: sup.reason || 'Suppressed Do-Not-Contact target blocked',
+        message: sup.reason || 'Suppressed employer blocked',
       });
       return NextResponse.json(
         { success: false, suppressed: true, error: sup.reason, logs: getEngineLogs() },
@@ -111,7 +110,7 @@ export async function POST(req: NextRequest) {
       complianceNotes: dispatchResult.instructionsApplied,
     };
 
-    if (!dispatchResult.supabaseLocked) {
+    if (!dispatchResult.lockedInDb) {
       await recordApplicationAsync(record);
     }
     await appendEngineLog({
