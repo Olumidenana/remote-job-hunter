@@ -71,15 +71,24 @@ function selectDiverseUniqueCompanies(jobs: RemoteJob[], limit: number): RemoteJ
 }
 
 /**
- * Dual-Track Scheduled Sweep (invoked by Cloudflare Cron Trigger 3x/day or on-demand):
- * Track A: Discovers real SMBs via OpenStreetMap, audits live websites, drafts personalized
- *          human pitches via Cloudflare Workers AI, and queues in D1 (or sends if AUTOPILOT_MODE=AUTO).
- * Track B: Scans cleaned remote engineering feeds, queues Form Reminders in D1, and sends
- *          direct-email apps when AUTOPILOT_MODE=AUTO and mailer secret is configured.
+ * Scheduled Sweep (Vercel Cron / Cloudflare Cron / Manual Trigger):
+ *
+ * PRIORITY 1 — Verified Remote Engineering Job Applications + Form Reminders:
+ *   Runs FIRST so slow third-party scrapers never cause a serverless timeout before jobs dispatch.
+ *   Every external email MUST pass ALL 5 unbypassable Fail-Closed Anti-Spam Gates inside
+ *   `sendApplicationOnBehalf()` (Permanent DNC suppression for Osean Labs K.K., explicit email only,
+ *   live DNS MX verification, Live Gmail `[Gmail]/Sent Mail` IMAP check / D1 atomic lock, and fail-closed).
+ *
+ * PRIORITY 2 — Workflow-Gap SMB Business Scout (optional / remaining time budget):
+ *   Queues audited SMB drafts in D1; only auto-sends if AUTOPILOT_MODE=AUTO.
  */
 async function handleScheduledSweep(req: NextRequest) {
   const startMs = Date.now();
   const autopilotMode = (getEnvVar('AUTOPILOT_MODE') || 'ASSISTED').toUpperCase();
+  const isPaused = autopilotMode === 'PAUSED' || autopilotMode === 'OFF';
+  const isDigestOnly =
+    req.nextUrl.searchParams.get('digestOnly') === '1' ||
+    req.nextUrl.searchParams.get('digestOnly') === 'true';
   const recipient = req.nextUrl.searchParams.get('email') || DEFAULT_CANDIDATE.email;
 
   try {
@@ -87,65 +96,11 @@ async function handleScheduledSweep(req: NextRequest) {
     const storageHealth = getStorageHealth();
     const sentToday = await d1CountSentToday();
 
-    // Rotate through discovery presets automatically across runs
-    const presetParam = req.nextUrl.searchParams.get('preset');
-    const slotIndex = Math.floor(Date.now() / (4 * 3600 * 1000)) % DISCOVERY_PRESETS.length;
-    const activePreset =
-      DISCOVERY_PRESETS.find((p) => p.id === presetParam) || DISCOVERY_PRESETS[slotIndex];
-
-    // ===== TRACK A: Automated Workflow-Gap Business Scout =====
-    const leadsQueued: string[] = [];
-    const leadsAutoSent: string[] = [];
-    let outreachRemaining = Math.max(0, 12 - sentToday.outreach);
-
-    const rawBusinesses = await discoverBusinessesFromOSM(activePreset.id, 10);
-    for (const biz of rawBusinesses) {
-      if (leadsQueued.length >= 3 || Date.now() - startMs > 18000) break;
-
-      let domain = '';
-      try {
-        domain = new URL(biz.website).hostname.replace(/^www\./, '').toLowerCase();
-      } catch {
-        continue;
-      }
-      if (await d1HasLeadDomain(domain)) continue;
-
-      const lead = await auditBusinessWebsite({
-        businessName: biz.name,
-        websiteUrl: biz.website,
-        niche: biz.niche,
-        region: biz.region,
-        knownEmail: biz.emailFromDirectory,
-      });
-
-      if (!lead) continue;
-      await d1UpsertWorkflowLead(lead);
-      leadsQueued.push(`${lead.businessName} (${lead.domain})`);
-
-      // In full AUTO mode, dispatch up to the safe daily outreach cap (12/day)
-      if (autopilotMode === 'AUTO' && outreachRemaining > 0 && lead.contactEmail && lead.mxVerified) {
-        const res = await sendPlainPersonalOutreach({
-          recipientEmail: lead.contactEmail,
-          subject: lead.pitchSubject,
-          textBody: lead.pitchBody,
-          companyName: lead.businessName,
-        });
-        await d1UpdateWorkflowLeadStatus(lead.id, {
-          status: res.success ? 'SENT' : 'DRAFT',
-          messageId: res.messageId,
-          errorMessage: res.error,
-          sentAt: res.success ? new Date().toISOString() : undefined,
-        });
-        if (res.success) {
-          outreachRemaining -= 1;
-          leadsAutoSent.push(`${lead.businessName} -> ${lead.contactEmail}`);
-        }
-      }
-    }
-
-    // ===== TRACK B: Cleaned Remote Engineering Job Scout =====
+    // ===== PRIORITY 1: Verified Remote Engineering Job Dispatch & Form Reminders =====
     const scanResult = await fetchRemoteJobs();
     const autoDispatched: string[] = [];
+    const blockedDuplicates: string[] = [];
+    const failedDispatches: string[] = [];
     const formRemindersLogged: string[] = [];
     let jobAppsRemaining = Math.max(0, 10 - sentToday.jobApps);
 
@@ -159,14 +114,26 @@ async function handleScheduledSweep(req: NextRequest) {
         !isAlreadyApplied(j.id, j.company, j.title, j.instructions?.recipientEmail, j.applyUrl || j.url)
     );
 
-    const selectedDirect = selectDiverseUniqueCompanies(directEmailJobs, 3);
-    for (const job of selectedDirect) {
-      if (Date.now() - startMs > 25000) break;
-      const pkg = generateApplicationPackage(job);
+    const batchLimit = parseInt(
+      req.nextUrl.searchParams.get('limit') || getEnvVar('CRON_AUTO_APPLY_LIMIT') || '3',
+      10
+    );
 
-      if (autopilotMode === 'AUTO' && jobAppsRemaining > 0) {
+    if (!isPaused && !isDigestOnly && jobAppsRemaining > 0 && batchLimit > 0) {
+      const selectedDirect = selectDiverseUniqueCompanies(
+        directEmailJobs,
+        Math.min(batchLimit, jobAppsRemaining)
+      );
+
+      for (const job of selectedDirect) {
+        if (Date.now() - startMs > 22000) break;
+        const pkg = generateApplicationPackage(job);
+
+        // Protected by all 5 fail-closed gates (Osean Labs DNC + MX + Gmail Sent IMAP + D1/Supabase lock)
         const res = await sendApplicationOnBehalf(job, pkg, undefined, 'JOB_APP');
+
         if (res.mode === 'DUPLICATE_BLOCKED' || res.mode === 'SUPPRESSED') {
+          blockedDuplicates.push(`${job.company}: ${res.error || res.mode}`);
           await appendEngineLog({
             level: 'WARN',
             category: 'DEDUP',
@@ -177,6 +144,7 @@ async function handleScheduledSweep(req: NextRequest) {
           });
           continue;
         }
+
         const record: ApplicationRecord = {
           id: res.lockRecordId || `cron-app-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           type: 'JOB_APP',
@@ -199,85 +167,171 @@ async function handleScheduledSweep(req: NextRequest) {
           errorMessage: res.error,
           complianceNotes: res.instructionsApplied,
         };
+
         if (!res.lockedInDb) {
           await recordApplicationAsync(record);
         }
+
         if (res.success) {
           jobAppsRemaining -= 1;
-          autoDispatched.push(`${job.company} (${job.title})`);
+          autoDispatched.push(`${job.company} (${job.title}) -> ${res.recipient}`);
+          await appendEngineLog({
+            level: 'SUCCESS',
+            category: 'DISPATCH',
+            company: job.company,
+            jobTitle: job.title,
+            target: res.recipient,
+            message: `[CRON] Verified email sent to ${res.recipient}`,
+            detail: res.note,
+          });
+        } else {
+          failedDispatches.push(`${job.company}: ${res.error || 'Failed'}`);
+          await appendEngineLog({
+            level: 'ERROR',
+            category: res.deliveryMode === 'BLOCKED_NO_PERSISTENT_DEDUP' ? 'STORAGE' : res.mxVerified ? 'DISPATCH' : 'MX_VERIFY',
+            company: job.company,
+            jobTitle: job.title,
+            target: res.recipient,
+            message: `[CRON] Delivery blocked/failed`,
+            detail: res.error || res.note,
+          });
         }
       }
     }
 
-    // Queue top Form-Only matched engineering roles into D1
-    const formOnlyJobs = scanResult.matchedJobs.filter(
-      (j) =>
-        j.instructions?.applicationRoute === 'FORM_ONLY' &&
-        j.matchScore >= 75 &&
-        j.safety?.riskLevel === 'VERIFIED_SAFE' &&
-        !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
-    );
+    // Queue top Form-Only matched engineering roles & send Olumide a Form Reminder digest
+    if (!isDigestOnly && Date.now() - startMs < 26000) {
+      const formOnlyJobs = scanResult.matchedJobs.filter(
+        (j) =>
+          j.instructions?.applicationRoute === 'FORM_ONLY' &&
+          j.matchScore >= 75 &&
+          j.safety?.riskLevel === 'VERIFIED_SAFE' &&
+          !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
+      );
 
-    const formTargets = selectDiverseUniqueCompanies(formOnlyJobs, 4);
-    const reminderItems: FormReminderItem[] = [];
-    for (const job of formTargets) {
-      const pkg = generateApplicationPackage(job);
-      reminderItems.push({ job, pkg });
-      const remRecord: ApplicationRecord = {
-        id: `cron-form-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        type: 'FORM_REMINDER',
-        jobId: job.id,
-        company: job.company,
-        jobTitle: job.title,
-        recipientEmail: '',
-        actualDeliveredTo: recipient,
-        deliveryMode: 'FORM_REMINDER_EMAIL',
-        applyUrl: job.applyUrl || job.url,
-        canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
-        subject: `Form Apply Ready: ${job.title} at ${job.company}`,
-        status: 'FORM_REMINDER',
-        sentAt: new Date().toISOString(),
-        cvAttached: pkg.recommendedCVFile,
-        hookPitch: pkg.hookPitch,
-        prewrittenAnswers: pkg.instructions.requiredAnswers,
-        complianceNotes: pkg.instructions.detectedInstructions,
-      };
-      const saved = await recordApplicationAsync(remRecord);
-      if (!saved.duplicateBlocked) {
-        formRemindersLogged.push(`${job.company} (${job.title})`);
+      const formTargets = selectDiverseUniqueCompanies(formOnlyJobs, 4);
+      const reminderItems: FormReminderItem[] = [];
+      for (const job of formTargets) {
+        const pkg = generateApplicationPackage(job);
+        reminderItems.push({ job, pkg });
+        const remRecord: ApplicationRecord = {
+          id: `cron-form-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          type: 'FORM_REMINDER',
+          jobId: job.id,
+          company: job.company,
+          jobTitle: job.title,
+          recipientEmail: '',
+          actualDeliveredTo: recipient,
+          deliveryMode: 'FORM_REMINDER_EMAIL',
+          applyUrl: job.applyUrl || job.url,
+          canonicalJobUrl: canonicalizeJobUrl(job.applyUrl || job.url),
+          subject: `Form Apply Ready: ${job.title} at ${job.company}`,
+          status: 'FORM_REMINDER',
+          sentAt: new Date().toISOString(),
+          cvAttached: pkg.recommendedCVFile,
+          hookPitch: pkg.hookPitch,
+          prewrittenAnswers: pkg.instructions.requiredAnswers,
+          complianceNotes: pkg.instructions.detectedInstructions,
+        };
+        const saved = await recordApplicationAsync(remRecord);
+        if (!saved.duplicateBlocked) {
+          formRemindersLogged.push(`${job.company} (${job.title})`);
+        }
+      }
+
+      if (reminderItems.length > 0) {
+        await sendFormReminderDigest(reminderItems, recipient);
       }
     }
 
-    if (reminderItems.length > 0) {
-      await sendFormReminderDigest(reminderItems, recipient);
+    // ===== PRIORITY 2: Optional Workflow-Gap SMB Business Scout (only if D1 or explicit flag & time remains) =====
+    const leadsQueued: string[] = [];
+    const leadsAutoSent: string[] = [];
+    const presetParam = req.nextUrl.searchParams.get('preset');
+    const slotIndex = Math.floor(Date.now() / (4 * 3600 * 1000)) % DISCOVERY_PRESETS.length;
+    const activePreset =
+      DISCOVERY_PRESETS.find((p) => p.id === presetParam) || DISCOVERY_PRESETS[slotIndex];
+
+    const shouldRunScout =
+      (storageHealth.backend === 'CLOUDFLARE_D1' || req.nextUrl.searchParams.get('includeScout') === '1') &&
+      Date.now() - startMs < 18000;
+
+    if (shouldRunScout) {
+      let outreachRemaining = Math.max(0, 12 - sentToday.outreach);
+      const rawBusinesses = await discoverBusinessesFromOSM(activePreset.id, 8);
+      for (const biz of rawBusinesses) {
+        if (leadsQueued.length >= 3 || Date.now() - startMs > 28000) break;
+
+        let domain = '';
+        try {
+          domain = new URL(biz.website).hostname.replace(/^www\./, '').toLowerCase();
+        } catch {
+          continue;
+        }
+        if (await d1HasLeadDomain(domain)) continue;
+
+        const lead = await auditBusinessWebsite({
+          businessName: biz.name,
+          websiteUrl: biz.website,
+          niche: biz.niche,
+          region: biz.region,
+          knownEmail: biz.emailFromDirectory,
+        });
+
+        if (!lead) continue;
+        await d1UpsertWorkflowLead(lead);
+        leadsQueued.push(`${lead.businessName} (${lead.domain})`);
+
+        if (autopilotMode === 'AUTO' && outreachRemaining > 0 && lead.contactEmail && lead.mxVerified) {
+          const res = await sendPlainPersonalOutreach({
+            recipientEmail: lead.contactEmail,
+            subject: lead.pitchSubject,
+            textBody: lead.pitchBody,
+            companyName: lead.businessName,
+          });
+          await d1UpdateWorkflowLeadStatus(lead.id, {
+            status: res.success ? 'SENT' : 'DRAFT',
+            messageId: res.messageId,
+            errorMessage: res.error,
+            sentAt: res.success ? new Date().toISOString() : undefined,
+          });
+          if (res.success) {
+            outreachRemaining -= 1;
+            leadsAutoSent.push(`${lead.businessName} -> ${lead.contactEmail}`);
+          }
+        }
+      }
     }
 
     await appendEngineLog({
       level: 'SUCCESS',
       category: 'CRON',
-      message: `Scheduled sweep (${autopilotMode}) · Preset: ${activePreset.label} · ${leadsQueued.length} business draft(s), ${leadsAutoSent.length} outreach sent, ${autoDispatched.length} job app(s) sent, ${formRemindersLogged.length} form role(s) queued`,
+      message: `Scheduled sweep (${autopilotMode}) · ${autoDispatched.length} verified job app(s) sent, ${blockedDuplicates.length} duplicate/DNC blocked, ${failedDispatches.length} failed, ${formRemindersLogged.length} form reminder(s) queued`,
     });
 
     return NextResponse.json({
       status: 'ok',
       autopilotMode,
       storage: storageHealth.backend,
-      presetUsed: activePreset.id,
+      scanned: scanResult.totalScanned,
+      directEmailCandidates: directEmailJobs.length,
+      jobAppsAutoSent: autoDispatched,
+      blockedDuplicates,
+      failedDispatches,
+      formRemindersQueued: formRemindersLogged,
       businessLeadsQueued: leadsQueued,
       businessLeadsAutoSent: leadsAutoSent,
-      jobsScanned: scanResult.totalScanned,
-      jobAppsSent: autoDispatched,
-      formRemindersLogged,
       durationMs: Date.now() - startMs,
     });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : 'Cron sweep failed';
+    const errorMsg = err instanceof Error ? err.message : 'Cron job execution failed';
+    console.error('Cron job error:', errorMsg);
     await appendEngineLog({
       level: 'ERROR',
       category: 'CRON',
-      message: 'Scheduled sweep error',
+      message: 'Scheduled cron sweep failed',
       detail: errorMsg,
     });
-    return NextResponse.json({ status: 'error', error: errorMsg }, { status: 500 });
+    return NextResponse.json({ success: false, error: errorMsg, status: 'error' }, { status: 500 });
   }
 }
