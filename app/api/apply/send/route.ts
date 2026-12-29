@@ -3,6 +3,7 @@ import { ApplicationRecord, RemoteJob } from '@/types/job';
 import { generateApplicationPackage } from '@/lib/pitch-generator';
 import { sendApplicationOnBehalf } from '@/lib/outbound-mailer';
 import { checkSuppression } from '@/lib/suppression-list';
+import { syncApplicationToGoogleSheet } from '@/lib/google-sheets-sync';
 import {
   recordApplicationAsync,
   syncPersistentHistory,
@@ -112,6 +113,19 @@ export async function POST(req: NextRequest) {
 
     if (!dispatchResult.lockedInDb) {
       await recordApplicationAsync(record);
+    }
+    if (dispatchResult.success) {
+      await syncApplicationToGoogleSheet({
+        company: job.company,
+        jobTitle: job.title,
+        tier: job.opportunityTier || 'STRONG_FIT',
+        matchScore: job.matchScore,
+        channel: 'DIRECT_EMAIL',
+        status: 'SENT',
+        target: dispatchResult.recipient,
+        cvAttached: dispatchResult.cvAttached,
+        notes: dispatchResult.note,
+      });
     }
     await appendEngineLog({
       level: dispatchResult.success ? 'SUCCESS' : 'ERROR',

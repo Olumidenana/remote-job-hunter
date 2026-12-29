@@ -1,0 +1,101 @@
+{
+  "fullName": "Olumide Adeyemi-Nana",
+  "firstName": "Olumide",
+  "lastName": "Adeyemi-Nana",
+  "email": "olumideadeyeminana@gmail.com",
+  "phone": "+234 814 964 0122",
+  "location": "Lagos, Nigeria (Worldwide Remote / GMT+1)",
+  "city": "Lagos",
+  "country": "Nigeria",
+  "timezone": "WAT (UTC+1 / GMT+1 — full overlap with EU/UK/CET and flexible US EST overlap)",
+  "portfolioUrl": "https://olumidenana.github.io/olumide-portfolio/",
+  "githubUrl": "https://github.com/Olumidenana",
+  "linkedinUrl": "https://www.linkedin.com/in/olumideadeyemi-nana",
+  "headline": "Full-Stack Software Engineer (TypeScript · Next.js · Python FastAPI · PostgreSQL/Supabase · Cloudflare)",
+  "summary": "Full-Stack Software Engineer with an engineering foundation from Obafemi Awolowo University (OAU). I build and ship end-to-end production web applications, typed Python FastAPI services, payment/webhook backends, and edge-deployed platforms across TypeScript, Next.js App Router, React, Node.js/Express, Python 3.12, Supabase/PostgreSQL, and Cloudflare Workers + D1.",
+  "education": {
+    "institution": "Obafemi Awolowo University (OAU)",
+    "location": "Ile-Ife, Nigeria",
+    "degree": "B.Sc. Engineering Foundation"
+  },
+  "verifiedCoreStacks": [
+    {
+      "category": "Frontend & Web Core",
+      "skills": ["TypeScript", "JavaScript (ES6+)", "Next.js (App Router)", "React", "Vite", "Tailwind CSS", "HTML5", "CSS3", "Three.js", "GSAP"]
+    },
+    {
+      "category": "Backend & APIs",
+      "skills": ["Node.js", "Express", "Python 3.12", "FastAPI", "Pydantic v2", "AsyncIO", "REST APIs", "Webhooks (HMAC-SHA512)", "Paystack API"]
+    },
+    {
+      "category": "Databases, Cloud & Automation",
+      "skills": ["PostgreSQL", "Supabase", "Cloudflare Workers", "Cloudflare D1", "SQLModel", "Google Sheets API", "Playwright", "Git / GitHub", "Docker"]
+    }
+  ],
+  "verifiedProjects": [
+    {
+      "name": "Remote Job Hunter & Autonomous ATS Pipeline",
+      "repo": "https://github.com/Olumidenana/remote-job-hunter",
+      "tech": ["TypeScript", "Next.js", "React", "Cloudflare Workers", "Cloudflare D1", "Playwright", "Supabase", "Node.js"],
+      "tags": ["typescript", "nextjs", "react", "cloudflare", "d1", "postgres", "supabase", "automation", "fullstack", "email", "playwright", "saas"],
+      "bullets": [
+        "Built a full-stack TypeScript/Next.js job discovery and application engine deployed on Cloudflare Workers + D1 with fail-closed deduplication, DNS-over-HTTPS MX verification, and live Gmail IMAP Sent-Mail guard.",
+        "Engineered an ATS crawler and Playwright form-filling worker with per-job tailored PDF CV generation and Google Sheets synchronization."
+      ]
+    },
+    {
+      "name": "Motion OAU — Real-Time Campus Transit Network",
+      "repo": "https://github.com/Olumidenana/motion-oau",
+      "tech": ["TypeScript", "Next.js", "React", "Supabase", "Firebase", "Leaflet", "Tailwind CSS"],
+      "tags": ["typescript", "nextjs", "react", "supabase", "firebase", "realtime", "maps", "geospatial", "fullstack", "mobile"],
+      "bullets": [
+        "Engineered a full-stack Next.js App Router + Supabase transit tracking web app with live Leaflet route visualization and real-time location updates."
+      ]
+    },
+    {
+      "name": "AutoCare AI — Multilingual Automotive Diagnostic API",
+      "repo": "https://github.com/Olumidenana/autocare-ai",
+      "tech": ["Python 3.12", "FastAPI", "Pydantic v2", "AsyncIO", "SQLModel", "aiosqlite", "uv"],
+      "tags": ["python", "fastapi", "pydantic", "asyncio", "ai", "api", "backend", "multilingual", "whatsapp", "diagnostics"],
+      "bullets": [
+        "Built an async Python 3.12 + FastAPI diagnostic microservice with Pydantic v2 schema validation and multilingual symptom-to-fault workflows."
+      ]
+    },
+    {
+      "name": "Commerce & Booking Backends (Skincare Store, Food Ordering, Salon Booking)",
+      "repo": "https://github.com/Olumidenana/skincare-brand-store",
+      "tech": ["Node.js", "Express", "Paystack", "Supabase SQL", "Google Sheets API", "JavaScript"],
+      "tags": ["nodejs", "express", "paystack", "payments", "fintech", "webhooks", "ecommerce", "booking", "sql", "backend"],
+      "bullets": [
+        "Shipped production Node.js/Express commerce and booking APIs featuring raw-body HMAC-SHA512 Paystack webhook verification, Supabase SQL schemas, and automated Google Sheets order tracking."
+      ]
+    },
+    {
+      "name": "ICT Flux Desk & Lean Sentinel — Python Market & Analytics Tools",
+      "repo": "https://github.com/Olumidenana/ict-flux-desk",
+      "tech": ["Python 3.12", "FastAPI", "MetaTrader5", "lightweight-charts.js", "NumPy", "httpx"],
+      "tags": ["python", "trading", "quant", "finance", "fintech", "data", "charts", "backend", "cli"],
+      "bullets": [
+        "Developed Python trading/charting utilities bridging MetaTrader 5 market feeds with interactive lightweight-charts.js dashboards and typed async CLI tooling."
+      ]
+    },
+    {
+      "name": "Interactive Web & 3D Brand Frontends (Ojaja Cinemas, Joie Cakes, Autocontentment 3D)",
+      "repo": "https://github.com/Olumidenana/autocontentment-luxury-3d",
+      "tech": ["React", "Vite", "Tailwind CSS", "Three.js", "GSAP", "Lenis", "JavaScript"],
+      "tags": ["frontend", "react", "vite", "tailwind", "threejs", "webgl", "3d", "ui", "ux", "animation", "design"],
+      "bullets": [
+        "Delivered responsive React + Vite + Tailwind web applications with interactive booking flows and smooth Three.js/GSAP visual experiences."
+      ]
+    }
+  ],
+  "standardAtsAnswers": {
+    "yearsOfExperience": "3",
+    "workAuthorizationGlobalRemote": "Yes — authorized to work remotely as an independent contractor or full-time remote employee from Nigeria (GMT+1 / WAT).",
+    "requiresSponsorshipForUsOnSite": "Yes, for US/EU relocation; No sponsorship needed for global remote / contractor roles.",
+    "noticePeriod": "Immediate (0 days notice — available to start this week).",
+    "salaryExpectationUsd": "$65,000 - $110,000/year (flexible based on role scope and remote location bands).",
+    "heardAboutUs": "Company careers board / online job listing",
+    "willingToRelocate": "Open to remote-first roles and international relocation with visa support."
+  }
+}

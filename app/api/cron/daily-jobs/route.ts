@@ -31,6 +31,7 @@ import {
 } from '@/lib/tracker';
 import { getEnvVar } from '@/lib/cf-env';
 import { checkSuppression } from '@/lib/suppression-list';
+import { syncApplicationToGoogleSheet } from '@/lib/google-sheets-sync';
 import { RemoteJob, ApplicationRecord } from '@/types/job';
 
 export const dynamic = 'force-dynamic';
@@ -175,6 +176,17 @@ async function handleScheduledSweep(req: NextRequest) {
         if (res.success) {
           jobAppsRemaining -= 1;
           autoDispatched.push(`${job.company} (${job.title}) -> ${res.recipient}`);
+          await syncApplicationToGoogleSheet({
+            company: job.company,
+            jobTitle: job.title,
+            tier: job.opportunityTier || 'STRONG_FIT',
+            matchScore: job.matchScore,
+            channel: 'DIRECT_EMAIL',
+            status: 'SENT',
+            target: res.recipient,
+            cvAttached: res.cvAttached,
+            notes: res.note,
+          });
           await appendEngineLog({
             level: 'SUCCESS',
             category: 'DISPATCH',
@@ -236,6 +248,17 @@ async function handleScheduledSweep(req: NextRequest) {
         const saved = await recordApplicationAsync(remRecord);
         if (!saved.duplicateBlocked) {
           formRemindersLogged.push(`${job.company} (${job.title})`);
+          await syncApplicationToGoogleSheet({
+            company: job.company,
+            jobTitle: job.title,
+            tier: job.opportunityTier || 'STRONG_FIT',
+            matchScore: job.matchScore,
+            channel: 'FORM_REMINDER',
+            status: 'FORM_REMINDER',
+            target: job.applyUrl || job.url,
+            cvAttached: pkg.recommendedCVFile,
+            notes: job.stretchBridgeNote || 'Web form application reminder queued',
+          });
         }
       }
 
