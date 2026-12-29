@@ -10,21 +10,115 @@ const STRICT_EMAIL_REGEX =
   /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
 const BLOCKED_LOCAL_PARTS = new Set([
+  // No-reply & system addresses
   'noreply',
   'no-reply',
   'donotreply',
   'do-not-reply',
   'mailer-daemon',
   'postmaster',
-  'abuse',
-  'privacy',
-  'legal',
-  'terms',
-  'dmca',
+  'webmaster',
+  'hostmaster',
+  'admin',
+  'administrator',
+  'notifications',
+  'notification',
+  'alerts',
+  'alert',
+  'newsletter',
+  'news',
   'unsubscribe',
   'sentry',
   'wixpress',
+  // Customer support & helpdesk (NEVER send job applications here!)
+  'support',
+  'help',
+  'helpdesk',
+  'customer',
+  'customers',
+  'customerservice',
+  'customersupport',
+  'care',
+  'customercare',
+  'service',
+  'services',
+  'feedback',
+  'bugs',
+  'bug',
+  'report',
+  'complaints',
+  'ticket',
+  'tickets',
+  // Sales, billing, generic inquiries, legal, PR
+  'sales',
+  'billing',
+  'invoice',
+  'invoices',
+  'accounts',
+  'accounting',
+  'finance',
+  'payments',
+  'info',
+  'information',
+  'hello',
+  'hi',
+  'hey',
+  'contact',
+  'contactus',
+  'general',
+  'office',
+  'reception',
+  'enquiries',
+  'inquiries',
+  'enquiry',
+  'inquiry',
+  'marketing',
+  'partners',
+  'partnerships',
+  'investor',
+  'investors',
+  'press',
+  'media',
+  'pr',
+  'events',
+  'security',
+  'sec',
+  'cert',
+  'compliance',
+  'gdpr',
+  'dpo',
+  'legal',
+  'privacy',
+  'terms',
+  'dmca',
+  'abuse',
 ]);
+
+const BLOCKED_LOCAL_PREFIXES = [
+  'noreply',
+  'no-reply',
+  'donotreply',
+  'do-not-reply',
+  'support',
+  'helpdesk',
+  'customer',
+  'billing',
+  'sales',
+  'marketing',
+  'privacy',
+  'legal',
+  'security',
+  'abuse',
+];
+
+export function isNonHiringLocalPart(localPart: string): boolean {
+  const lp = localPart.trim().toLowerCase();
+  if (!lp) return true;
+  if (BLOCKED_LOCAL_PARTS.has(lp)) return true;
+  return BLOCKED_LOCAL_PREFIXES.some(
+    (prefix) => lp === prefix || lp.startsWith(`${prefix}-`) || lp.startsWith(`${prefix}_`) || lp.startsWith(`${prefix}.`) || lp.startsWith(`${prefix}+`)
+  );
+}
 
 const BLOCKED_DOMAINS = new Set([
   'example.com',
@@ -172,17 +266,13 @@ export async function verifyRecipientEmail(rawEmail?: string): Promise<EmailVeri
     };
   }
 
-  if (
-    BLOCKED_LOCAL_PARTS.has(localPart) ||
-    localPart.startsWith('noreply') ||
-    localPart.startsWith('no-reply')
-  ) {
+  if (isNonHiringLocalPart(localPart)) {
     return {
       valid: false,
       email,
       domain,
       mxRecords: [],
-      reason: `Blocked non-reply mailbox prefix ("${localPart}@...").`,
+      reason: `Blocked non-hiring / customer support mailbox ("${localPart}@${domain}") — applications must only go to hiring, engineering, or founder addresses.`,
     };
   }
 

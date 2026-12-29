@@ -288,7 +288,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
         const cleanDesc = cleanHtml(item.description);
         const { score, reasons, synergy } = calculateMatchScore(item.title, item.tags || [], cleanDesc);
 
-        if (score >= 68 && isLocationCompatible(item.location)) {
+        if (score >= 55 && isLocationCompatible(item.location)) {
           const publishedDate = new Date(item.created_at * 1000);
           const isUrgent = now.getTime() - publishedDate.getTime() < 48 * 3600 * 1000;
 
@@ -362,7 +362,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
         const cleanDesc = cleanHtml(item.jobDescription || '');
         const { score, reasons, synergy } = calculateMatchScore(cleanTitle, ['Remote', 'Software'], cleanDesc);
 
-        if (score >= 68 && isLocationCompatible(item.jobGeo)) {
+        if (score >= 55 && isLocationCompatible(item.jobGeo)) {
           const publishedDate = new Date(item.pubDate);
           const isUrgent = now.getTime() - publishedDate.getTime() < 72 * 3600 * 1000;
           const salaryText =
@@ -439,7 +439,7 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
         const cleanDesc = cleanHtml(item.description || '');
         const { score, reasons, synergy } = calculateMatchScore(item.title, item.tags || [], cleanDesc);
 
-        if (score >= 68 && isLocationCompatible(item.candidate_required_location)) {
+        if (score >= 55 && isLocationCompatible(item.candidate_required_location)) {
           const publishedDate = new Date(item.publication_date);
           const isUrgent = now.getTime() - publishedDate.getTime() < 72 * 3600 * 1000;
 
@@ -501,13 +501,20 @@ export async function fetchRemoteJobs(): Promise<ScanResult> {
     console.error('Error fetching from Remotive:', err);
   }
 
-  // Apply shift detection
+  // Apply shift detection & Strong Fit vs Stretch Opportunity tiering
   for (const j of jobs) {
     if (j.isNightShift === undefined) {
       const shift = detectShiftType(j.title, j.tags, j.description, j.location);
       j.isNightShift = shift.isNightShift;
       j.shiftType = shift.shiftType;
       j.shiftReason = shift.shiftReason;
+    }
+    if (j.matchScore >= 78) {
+      j.opportunityTier = 'STRONG_FIT';
+    } else {
+      j.opportunityTier = 'STRETCH_OPPORTUNITY';
+      const overlapText = j.synergyStack.length > 0 ? j.synergyStack.slice(0, 3).join(', ') : 'Full-Stack TypeScript & Python APIs';
+      j.stretchBridgeNote = `Stretch Opportunity (${j.matchScore}% overlap via ${overlapText}): Lead with your shipped end-to-end production apps (Next.js App Router, FastAPI, Supabase/D1, Paystack webhooks) and rapid cross-stack execution velocity — teams rarely require 100% checkbox match.`;
     }
   }
 

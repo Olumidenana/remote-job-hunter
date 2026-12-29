@@ -72,6 +72,21 @@ assert.equal(fakeOutreachCheck.valid, false, 'Fake placeholder domain must be bl
 const noReplyCheck = await verifyRecipientEmail('noreply@gmail.com');
 assert.equal(noReplyCheck.valid, false, 'noreply@ must be blocked');
 
+for (const nonHiring of ['support@gmail.com', 'help@gmail.com', 'info@gmail.com', 'sales@gmail.com', 'billing@gmail.com', 'support-desk@gmail.com']) {
+  const res = await verifyRecipientEmail(nonHiring);
+  assert.equal(res.valid, false, `Non-hiring mailbox ${nonHiring} must be blocked`);
+}
+
+const supportInListing = analyzeJobInstructions({
+  title: 'Full-Stack Engineer',
+  company: 'SomeSaaS',
+  description: 'Need help with our billing? Email support@somesaas.io or sales@somesaas.io. Apply via our portal.',
+  applyUrl: 'https://boards.greenhouse.io/somesaas/jobs/123',
+  tags: ['typescript'],
+});
+assert.equal(supportInListing.applicationRoute, 'FORM_ONLY', 'Listings with only support@/sales@ must route to FORM_ONLY');
+assert.equal(supportInListing.hasDirectEmail, false, 'support@ must NEVER be picked as a direct recruiter email');
+
 const nonexistentDomainCheck = await verifyRecipientEmail('jobs@this-domain-definitely-does-not-exist-xyz12345.invalid');
 assert.equal(nonexistentDomainCheck.valid, false, 'Nonexistent domain must fail DNS MX check');
 

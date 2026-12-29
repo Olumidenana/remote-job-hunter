@@ -199,12 +199,12 @@ async function handleScheduledSweep(req: NextRequest) {
       }
     }
 
-    // Queue top Form-Only matched engineering roles & send Olumide a Form Reminder digest
+    // Queue top Form-Only matched engineering roles (including high-upside Stretch roles >= 60%)
     if (!isDigestOnly && Date.now() - startMs < 26000) {
       const formOnlyJobs = scanResult.matchedJobs.filter(
         (j) =>
           j.instructions?.applicationRoute === 'FORM_ONLY' &&
-          j.matchScore >= 75 &&
+          j.matchScore >= 60 &&
           j.safety?.riskLevel === 'VERIFIED_SAFE' &&
           !isAlreadyApplied(j.id, j.company, j.title, undefined, j.applyUrl || j.url)
       );

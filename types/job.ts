@@ -37,6 +37,8 @@ export interface RemoteJob {
   salary?: string;
   publishedAt: string;
   matchScore: number;
+  opportunityTier?: 'STRONG_FIT' | 'STRETCH_OPPORTUNITY';
+  stretchBridgeNote?: string;
   matchReasons: string[];
   synergyStack: string[];
   urgent?: boolean;

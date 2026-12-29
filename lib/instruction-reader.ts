@@ -1,5 +1,6 @@
 import { InstructionAnalysis, RemoteJob } from '@/types/job';
 import { DEFAULT_CANDIDATE } from './profile';
+import { isNonHiringLocalPart } from './email-verifier';
 
 // Email regex pattern
 const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
@@ -44,11 +45,14 @@ export function analyzeJobInstructions(job: Pick<RemoteJob, 'title' | 'company' 
   // Priority A: Explicit mailto: link in applyUrl
   if (job.applyUrl && job.applyUrl.toLowerCase().startsWith('mailto:')) {
     const mailtoAddr = job.applyUrl.replace(/^mailto:/i, '').split('?')[0].trim().toLowerCase();
-    const isIgnored = IGNORED_EMAILS.some(ign => mailtoAddr.includes(ign));
+    const localPart = mailtoAddr.split('@')[0] || '';
+    const isIgnored = IGNORED_EMAILS.some(ign => mailtoAddr.includes(ign)) || isNonHiringLocalPart(localPart);
     if (mailtoAddr && EMAIL_REGEX.test(mailtoAddr) && !isIgnored) {
       recipientEmail = mailtoAddr;
       emailSource = 'MAILTO_LINK';
       detectedInstructions.push(`Verified mailto: application link detected: ${recipientEmail}`);
+    } else if (mailtoAddr && isNonHiringLocalPart(localPart)) {
+      detectedInstructions.push(`Ignored non-hiring / support mailbox (${mailtoAddr}) — routed to Form Reminder.`);
     }
     EMAIL_REGEX.lastIndex = 0;
   }
@@ -58,7 +62,12 @@ export function analyzeJobInstructions(job: Pick<RemoteJob, 'title' | 'company' 
     const matches = text.match(EMAIL_REGEX) || [];
     for (const m of matches) {
       const cleanEmail = m.toLowerCase().trim();
-      const isIgnored = IGNORED_EMAILS.some(ign => cleanEmail.includes(ign));
+      const localPart = cleanEmail.split('@')[0] || '';
+      const isIgnored = IGNORED_EMAILS.some(ign => cleanEmail.includes(ign)) || isNonHiringLocalPart(localPart);
+      if (isNonHiringLocalPart(localPart)) {
+        detectedInstructions.push(`Ignored non-hiring / support mailbox (${cleanEmail}).`);
+        continue;
+      }
       if (!isIgnored && cleanEmail.includes('.') && !cleanEmail.endsWith('.')) {
         recipientEmail = cleanEmail;
         emailSource = 'EXPLICIT_BODY';

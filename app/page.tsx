@@ -49,7 +49,7 @@ export default function Home() {
   const [outboxInitialTab, setOutboxInitialTab] = useState<'ALL' | 'SENT' | 'FORM_REMINDER' | 'FAILED' | 'LOGS'>('ALL');
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedFilter, setSelectedFilter] = useState<'all' | 'night' | 'ransica' | 'hn' | 'direct_email' | 'german' | 'gulf' | 'translated' | 'godseye' | 'urgent' | 'top' | 'nextjs' | 'python'>('all');
+  const [selectedFilter, setSelectedFilter] = useState<'all' | 'stretch' | 'night' | 'ransica' | 'hn' | 'direct_email' | 'german' | 'gulf' | 'translated' | 'godseye' | 'urgent' | 'top' | 'nextjs' | 'python'>('all');
   const [hideApplied, setHideApplied] = useState(false);
   const [activeApplyJob, setActiveApplyJob] = useState<RemoteJob | null>(null);
   const [activeMode, setActiveMode] = useState<'jobs' | 'outreach'>('outreach');
@@ -268,6 +268,7 @@ export default function Home() {
       if (!matchSearch) return false;
 
       // Filter category
+      if (selectedFilter === 'stretch') return job.opportunityTier === 'STRETCH_OPPORTUNITY' || (job.matchScore >= 55 && job.matchScore < 78);
       if (selectedFilter === 'night') return !!job.isNightShift;
       if (selectedFilter === 'ransica') return job.source === 'Ransica';
       if (selectedFilter === 'hn') return job.source === 'HackerNews';
@@ -510,6 +511,7 @@ export default function Home() {
             <div className="flex flex-wrap items-center gap-1.5">
               {[
                 { id: 'all', label: 'All Matches' },
+                { id: 'stretch', label: '🚀 Stretch Opportunities (55–77%)' },
                 { id: 'night', label: '🌙 Night / US-Hours Shift' },
                 { id: 'ransica', label: '🌍 Ransica Global' },
                 { id: 'german', label: '🇩🇪 German / DACH Market' },
