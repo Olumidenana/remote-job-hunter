@@ -84,7 +84,9 @@ export function saveLedger(entries) {
   fs.writeFileSync(LEDGER_FILE, JSON.stringify(entries, null, 2), 'utf-8');
 }
 
-const LOCKING_STATUSES = new Set(['SUBMITTED', 'NEEDS_HUMAN_REVIEW', 'SENT', 'FORM_REMINDER', 'LOCKED']);
+// ONLY lock permanently on actual submissions or pre-submit locks (never let a prior non-submitted pause block a fixed run,
+// while GUARANTEED never to submit twice once Submit is ever clicked!)
+const LOCKING_STATUSES = new Set(['SUBMITTED', 'LOCKED_SUBMITTING', 'SENT', 'LOCKED']);
 
 export function isDuplicateApplication(job, ledger) {
   const cUrl = canonicalizeUrl(job.applyUrl || job.url);

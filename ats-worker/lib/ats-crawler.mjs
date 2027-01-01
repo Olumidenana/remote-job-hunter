@@ -39,20 +39,33 @@ const DEFAULT_LEVER_BOARDS = [
 ];
 
 const DEFAULT_ASHBY_BOARDS = [
-  'linear',
   'resend',
-  'raycast',
+  'linear',
+  'inngest',
   'cal',
   'dub',
-  'clerk',
   'neon',
   'liveblocks',
   'trigger',
-  'inngest',
   'modal',
   'turso',
   'fly',
+  'raycast',
+  'railway',
+  'render',
+  'mintlify',
+  'knock',
+  'infisical',
+  'upstash',
+  'tinybird',
+  'convex',
+  'e2b',
+  'browserbase',
+  'firecrawl',
+  'langfuse',
+  'posthog',
   'replit',
+  'clerk',
 ];
 
 const ENGINEERING_TITLE_REGEX =
@@ -358,8 +371,13 @@ export async function crawlLiveAtsJobs({ includeStretch = true, maxPerCompany = 
 
   const filtered = all.filter((j) => (includeStretch ? true : j.tier === 'STRONG_FIT'));
 
-  // Sort by Strong Fit + score descending, then cap per company so we spread across distinct employers
-  filtered.sort((a, b) => b.matchScore - a.matchScore);
+  // Sort: in auto mode prioritize CAPTCHA-free ATS platforms (ASHBY, LEVER) ahead of reCAPTCHA-heavy Greenhouse, then by score
+  const atsPriority = { ASHBY: 2, LEVER: 1, GREENHOUSE: 0 };
+  filtered.sort((a, b) => {
+    const pDiff = (atsPriority[b.ats] || 0) - (atsPriority[a.ats] || 0);
+    if (pDiff !== 0) return pDiff;
+    return b.matchScore - a.matchScore;
+  });
 
   const companyCounts = new Map();
   const diverse = [];

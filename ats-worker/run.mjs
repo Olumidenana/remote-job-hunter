@@ -178,6 +178,7 @@ async function main() {
       );
 
       // Stage 2: Fill (and optionally submit) the real ATS form via Playwright
+      const entryId = `ats-${Date.now()}-${i}`;
       let formRes;
       if (browser) {
         console.log(`  [4/4] Opening ${job.ats} form in Playwright (${args.mode})...`);
@@ -188,6 +189,23 @@ async function main() {
           copy,
           pdfPath: cvResult.pdfPath,
           mode: args.mode,
+          onBeforeSubmit: async () => {
+            if (args.mode !== 'dry-run') {
+              recordLedgerEntry({
+                id: entryId,
+                jobId: job.id,
+                company: job.company,
+                title: job.title,
+                tier: job.tier,
+                matchScore: job.matchScore,
+                ats: job.ats,
+                applyUrl: job.applyUrl,
+                status: 'LOCKED_SUBMITTING',
+                cvFile: cvResult.pdfPath,
+                reason: 'Pre-submit anti-duplicate lock acquired before clicking Submit',
+              });
+            }
+          },
         });
       } else {
         formRes = {
@@ -204,10 +222,17 @@ async function main() {
       else if (formRes.status === 'NEEDS_HUMAN_REVIEW') summary.humanReview++;
       else summary.failed++;
 
-      // Record in dedup ledger (skip locking dry runs so you can run assisted/auto right after!)
+      // Record final result in dedup ledger (preserve LOCKED_SUBMITTING if Submit was already clicked so we NEVER double-submit!)
       if (args.mode !== 'dry-run') {
+        const existingLocked = loadLedger().find((e) => e.id === entryId && e.status === 'LOCKED_SUBMITTING');
+        const finalStatus =
+          formRes.status === 'SUBMITTED'
+            ? 'SUBMITTED'
+            : existingLocked
+            ? 'LOCKED_SUBMITTING'
+            : formRes.status;
         recordLedgerEntry({
-          id: `ats-${Date.now()}-${i}`,
+          id: entryId,
           jobId: job.id,
           company: job.company,
           title: job.title,
@@ -215,7 +240,7 @@ async function main() {
           matchScore: job.matchScore,
           ats: job.ats,
           applyUrl: job.applyUrl,
-          status: formRes.status,
+          status: finalStatus,
           cvFile: cvResult.pdfPath,
           screenshotPath: formRes.screenshotPath,
           reason: formRes.reason,
